@@ -57,25 +57,49 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return '$h:$m';
   }
 
-  Future<void> _togglePumps(BuildContext context, bool on) async {
+  Future<void> _toggleMode(
+    BuildContext context,
+    bool manual,
+    ChillerState? state,
+  ) async {
     try {
-      await widget.firebase.setPumps(on);
+      if (manual) {
+        // Seed the manual outputs with the plant's live state so a stale
+        // command from an earlier session cannot start the compressor.
+        await widget.firebase.enterManualMode(
+          compressorOn: state?.compressorOn ?? false,
+          outgoingPumpOn: state?.pump1On ?? false,
+        );
+      } else {
+        await widget.firebase.setMode('auto');
+      }
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Could not change mode')));
+    }
+  }
+
+  Future<void> _toggleCompressor(BuildContext context, bool on) async {
+    try {
+      await widget.firebase.setCompressor(on);
     } catch (_) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not set pump state')),
+        const SnackBar(content: Text('Could not set chiller state')),
       );
     }
   }
 
-  Future<void> _toggleMode(BuildContext context, String mode) async {
+  Future<void> _toggleOutgoingPump(BuildContext context, bool on) async {
     try {
-      await widget.firebase.setMode(mode);
+      await widget.firebase.setOutgoingPump(on);
     } catch (_) {
       if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Could not change mode')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('Could not set pump state')));
     }
   }
 
@@ -100,11 +124,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
             stream: widget.firebase.heartbeatStream(),
             linkedId: widget.linkedId!,
             time: _time,
-                      ),
-                      const SizedBox(height: 12),
-                      _ControlSourceBadge(firebase: widget.firebase),
-                      const SizedBox(height: 12),
-                      SectionCard(
+          ),
+          const SizedBox(height: 12),
+          _ControlSourceBadge(firebase: widget.firebase),
+          const SizedBox(height: 12),
+          SectionCard(
             title: 'Room climate',
             icon: Icons.thermostat_outlined,
             child: StreamBuilder<DhTelemetry>(
@@ -167,8 +191,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           children: [
                             _Metric(label: 'Temp', value: _fmt(tempC)),
                             _Metric(label: 'Dew point', value: _fmt(dewC)),
-                            _Metric(
-                                label: 'Humidity', value: _pct(humidity)),
+                            _Metric(label: 'Humidity', value: _pct(humidity)),
                           ],
                         ),
                         if (condition != null && condition.isNotEmpty) ...[
@@ -176,13 +199,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           Text(
                             '$condition · feels like '
                             '${_fmt(wx?.feelsLikeC)}',
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
+                            style: Theme.of(context).textTheme.bodySmall
                                 ?.copyWith(
-                                  color: Theme.of(context)
-                                      .colorScheme
-                                      .outline,
+                                  color: Theme.of(context).colorScheme.outline,
                                 ),
                           ),
                         ],
@@ -226,17 +245,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     style: Theme.of(context).textTheme.bodySmall,
                   );
                 }
-                const labels = [
-                  'Pipe 1',
-                  'Pipe 2',
-                  'Pipe 3',
-                  'Pipe 4',
-                ];
+                const labels = ['Pipe 1', 'Pipe 2', 'Pipe 3', 'Pipe 4'];
                 return _MetricRow(
                   children: [
-                    for (var i = 0;
-                        i < temps.length && i < labels.length;
-                        i++)
+                    for (var i = 0; i < temps.length && i < labels.length; i++)
                       _Metric(label: labels[i], value: _fmt(temps[i])),
                     _Metric(label: 'Delta T', value: _fmt(t?.deltaTC)),
                   ],
@@ -245,7 +257,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
           const SizedBox(height: 12),
-          // ── Control section (pumps + auto/manual) ────────────────────
+          // ── Control section (pump + chiller, auto/manual) ─────────────
           SectionCard(
             title: 'Control',
             icon: Icons.power_settings_new,
@@ -260,81 +272,50 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 return StreamBuilder<MonitorTelemetry>(
                   stream: widget.firebase.monitorStream(),
                   builder: (context, monSnap) {
-                    final te = monSnap.data;
-                    final mode = ctrl?.mode ?? te?.mode ?? 'auto';
-                    final pumpsOn = mode == 'manual'
-                        ? (ctrl?.pumpsOn ?? te?.pumpsOn ?? false)
-                        : (te?.pumpsOn ?? ctrl?.pumpsOn ?? false);
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    final mode = ctrl?.mode ?? monSnap.data?.mode ?? 'auto';
+                    final manual = mode == 'manual';
+                    return StreamBuilder<ChillerState>(
+                      stream: widget.firebase.chillerStateStream(),
+                      builder: (context, chSnap) {
+                        final state = chSnap.data;
+                        // In manual mode the control node is the freshest
+                        // source (the app just wrote it); in auto mode the
+                        // chiller's reported state wins.
+                        final pumpOn = manual
+                            ? (ctrl?.outgoingPumpOn ?? state?.pump1On ?? false)
+                            : (state?.pump1On ?? ctrl?.outgoingPumpOn ?? false);
+                        final chillerOn = manual
+                            ? (ctrl?.compressorOn ??
+                                  state?.compressorOn ??
+                                  false)
+                            : (state?.compressorOn ??
+                                  ctrl?.compressorOn ??
+                                  false);
+                        return Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            const Text('Pumps',
-                                style: TextStyle(fontWeight: FontWeight.w500)),
-                            const Text('Mode',
-                                style: TextStyle(fontWeight: FontWeight.w500)),
-                          ],
-                        ),
-                        const SizedBox(height: 8),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: !pumpsOn
-                                    ? () => _togglePumps(context, true)
-                                    : null,
-                                icon:
-                                    const Icon(Icons.power, size: 18),
-                                label: const Text('Pumps ON'),
-                              ),
+                            _DeviceControl(
+                              id: 'pump',
+                              label: 'PUMP',
+                              on: pumpOn,
+                              manual: manual,
+                              onModeChanged: (wantManual) =>
+                                  _toggleMode(context, wantManual, state),
+                              onSetOn: (on) => _toggleOutgoingPump(context, on),
                             ),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: OutlinedButton.icon(
-                                onPressed: pumpsOn
-                                    ? () => _togglePumps(context, false)
-                                    : null,
-                                icon: const Icon(Icons.power_off, size: 18),
-                                label: const Text('Pumps OFF'),
-                              ),
+                            const Divider(height: 24),
+                            _DeviceControl(
+                              id: 'chiller',
+                              label: 'CHILLER',
+                              on: chillerOn,
+                              manual: manual,
+                              onModeChanged: (wantManual) =>
+                                  _toggleMode(context, wantManual, state),
+                              onSetOn: (on) => _toggleCompressor(context, on),
                             ),
                           ],
-                        ),
-                        const SizedBox(height: 12),
-                        Wrap(
-                          spacing: 8,
-                          runSpacing: 8,
-                          children: ['auto', 'manual']
-                              .map((m) => ChoiceChip(
-                                    label: Text(m),
-                                    selected: mode == m,
-                                    onSelected: (sel) {
-                                      if (sel) _toggleMode(context, m);
-                                    },
-                                  ))
-                              .toList(),
-                        ),
-                        const Divider(height: 24),
-                        StreamBuilder<ChillerState>(
-                          stream: widget.firebase.chillerStateStream(),
-                          builder: (context, c2) {
-                            final s = c2.data;
-                            return Column(
-                              children: [
-                                _StatusTile(
-                                    label: 'Compressor',
-                                    on: s?.compressorOn ?? false),
-                                const SizedBox(height: 8),
-                                _StatusTile(
-                                    label: 'Water pump',
-                                    on: s?.pump1On ?? false),
-                              ],
-                            );
-                          },
-                        ),
-                      ],
+                        );
+                      },
                     );
                   },
                 );
@@ -362,15 +343,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         );
                         final indoor = dewPointC(dh?.tempC, dh?.humidityPct);
                         final ref = _higher(outdoor, indoor);
-                        final params =
-                            cSnap.data ?? const ControlParams();
+                        final params = cSnap.data ?? const ControlParams();
                         final floor = ref == null
                             ? null
                             : ref + params.dewpointMarginC;
                         final margin = params.dewpointMarginC;
                         return Column(
-                          crossAxisAlignment:
-                              CrossAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             _MetricRow(
                               children: [
@@ -379,7 +358,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                   value: _fmt(outdoor),
                                 ),
                                 _Metric(
-                                    label: 'Indoor DP', value: _fmt(indoor)),
+                                  label: 'Indoor DP',
+                                  value: _fmt(indoor),
+                                ),
                                 _Metric(
                                   label: 'Ref DP',
                                   value: _fmt(ref),
@@ -397,13 +378,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               'Ref DP = max(outdoor, indoor) · floor = '
                               'ref + margin ($margin °C) — computed from '
                               'the live Firebase stream.',
-                              style: Theme.of(context)
-                                  .textTheme
-                                  .bodySmall
+                              style: Theme.of(context).textTheme.bodySmall
                                   ?.copyWith(
-                                    color: Theme.of(context)
-                                        .colorScheme
-                                        .outline,
+                                    color: Theme.of(
+                                      context,
+                                    ).colorScheme.outline,
                                   ),
                             ),
                           ],
@@ -425,8 +404,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 final t = snap.data;
                 return _MetricRow(
                   children: [
-                    _Metric(
-                        label: 'Ref dew point', value: _fmt(t?.dewPointC)),
+                    _Metric(label: 'Ref dew point', value: _fmt(t?.dewPointC)),
                     _Metric(
                       label: 'Water floor',
                       value: _fmt(t?.waterFloorC),
@@ -520,8 +498,7 @@ class _StatusCard extends StatelessWidget {
                   : Theme.of(context).colorScheme.error,
             ),
             title: Text(online ? 'Gateway online' : 'Gateway offline'),
-            subtitle:
-                Text('System $linkedId · heartbeat ${time(hb?.ts)}'),
+            subtitle: Text('System $linkedId · heartbeat ${time(hb?.ts)}'),
             trailing: const Icon(Icons.router),
           ),
         );
@@ -571,6 +548,98 @@ class _Metric extends StatelessWidget {
   }
 }
 
+/// One controllable output on the Control card: live state, an auto/manual
+/// selector and manual ON/OFF buttons.
+class _DeviceControl extends StatelessWidget {
+  const _DeviceControl({
+    required this.id,
+    required this.label,
+    required this.on,
+    required this.manual,
+    required this.onModeChanged,
+    required this.onSetOn,
+  });
+
+  /// Used to build stable keys for widget tests and tooling.
+  final String id;
+  final String label;
+  final bool on;
+  final bool manual;
+  final ValueChanged<bool> onModeChanged;
+  final ValueChanged<bool> onSetOn;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final onColor = Colors.green.shade700;
+    final offColor = theme.colorScheme.outline;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Text(
+              label,
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const Spacer(),
+            Icon(
+              on ? Icons.power : Icons.power_off,
+              size: 18,
+              color: on ? onColor : offColor,
+            ),
+            const SizedBox(width: 6),
+            Text(
+              on ? 'ON' : 'OFF',
+              key: ValueKey('$id-state'),
+              style: theme.textTheme.labelLarge?.copyWith(
+                color: on ? onColor : offColor,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            ChoiceChip(
+              key: ValueKey('$id-auto'),
+              label: const Text('AUTO'),
+              selected: !manual,
+              onSelected: (selected) {
+                if (selected) onModeChanged(false);
+              },
+            ),
+            ChoiceChip(
+              key: ValueKey('$id-manual'),
+              label: const Text('MANUAL'),
+              selected: manual,
+              onSelected: (selected) {
+                if (selected) onModeChanged(true);
+              },
+            ),
+            OutlinedButton(
+              key: ValueKey('$id-on'),
+              onPressed: manual && !on ? () => onSetOn(true) : null,
+              child: const Text('ON'),
+            ),
+            OutlinedButton(
+              key: ValueKey('$id-off'),
+              onPressed: manual && on ? () => onSetOn(false) : null,
+              child: const Text('OFF'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}
+
 class _StatusTile extends StatelessWidget {
   const _StatusTile({required this.label, required this.on});
 
@@ -594,11 +663,11 @@ class _StatusTile extends StatelessWidget {
         Text(
           on ? 'ON' : 'OFF',
           style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                color: on
-                    ? Colors.green.shade700
-                    : Theme.of(context).colorScheme.outline,
-                fontWeight: FontWeight.bold,
-              ),
+            color: on
+                ? Colors.green.shade700
+                : Theme.of(context).colorScheme.outline,
+            fontWeight: FontWeight.bold,
+          ),
         ),
       ],
     );
@@ -654,9 +723,9 @@ class _ControlSourceBadge extends StatelessWidget {
               Text(
                 label,
                 style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: color,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  color: color,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ],
           ),

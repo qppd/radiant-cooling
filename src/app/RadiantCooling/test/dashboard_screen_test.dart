@@ -79,11 +79,18 @@ void main() {
     expect(find.text('22.4 °C'), findsOneWidget);
 
     expect(find.text('Room climate'), findsOneWidget);
-    expect(find.text('Compressor + fan'), findsOneWidget);
-    expect(find.text('Outgoing pump'), findsOneWidget);
+    expect(find.text('PUMP'), findsOneWidget);
+    expect(find.text('CHILLER'), findsOneWidget);
+    expect(find.text('Compressor'), findsNothing);
     expect(find.text('Dehumidifier'), findsWidgets);
-    expect(find.text('ON'), findsNWidgets(2));
-    expect(find.text('OFF'), findsOneWidget);
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('pump-state'))).data,
+      'ON',
+    );
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('chiller-state'))).data,
+      'OFF',
+    );
 
     expect(find.text('26.0 °C'), findsOneWidget);
     expect(find.text('55 %'), findsOneWidget);
@@ -112,7 +119,7 @@ void main() {
     expect(find.text('—'), findsWidgets);
   });
 
-  testWidgets('manual mode exposes separate compressor and pump switches', (
+  testWidgets('manual mode exposes PUMP and CHILLER ON/OFF controls', (
     tester,
   ) async {
     final firebase = FakeRadiantFirebase(
@@ -131,36 +138,66 @@ void main() {
 
     expect(
       tester
-          .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'manual'))
+          .widget<ChoiceChip>(find.byKey(const ValueKey('pump-manual')))
+          .selected,
+      isTrue,
+    );
+    expect(
+      tester
+          .widget<ChoiceChip>(find.byKey(const ValueKey('chiller-manual')))
           .selected,
       isTrue,
     );
 
-    final compressor = tester.widget<SwitchListTile>(
-      find.byKey(const ValueKey('compressor-switch')),
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('pump-state'))).data,
+      'OFF',
     );
-    final outgoing = tester.widget<SwitchListTile>(
-      find.byKey(const ValueKey('outgoing-pump-switch')),
+    expect(
+      tester.widget<Text>(find.byKey(const ValueKey('chiller-state'))).data,
+      'ON',
     );
-    expect(compressor.value, isTrue);
-    expect(outgoing.value, isFalse);
-    expect(find.text('Compressor + condenser fan'), findsOneWidget);
-    expect(find.text('Outgoing pump'), findsOneWidget);
 
-    await tester.tap(find.byKey(const ValueKey('compressor-switch')));
+    // PUMP is off, so ON is offered; CHILLER is on, so OFF is offered.
+    expect(
+      tester
+          .widget<OutlinedButton>(find.byKey(const ValueKey('pump-on')))
+          .onPressed,
+      isNotNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.byKey(const ValueKey('pump-off')))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.byKey(const ValueKey('chiller-on')))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.byKey(const ValueKey('chiller-off')))
+          .onPressed,
+      isNotNull,
+    );
+
+    await tester.tap(find.byKey(const ValueKey('chiller-off')));
     await tester.pump();
     expect(firebase.lastCompressorWrite, isFalse);
 
-    await tester.tap(find.byKey(const ValueKey('outgoing-pump-switch')));
+    await tester.tap(find.byKey(const ValueKey('pump-on')));
     await tester.pump();
     expect(firebase.lastOutgoingPumpWrite, isTrue);
 
-    await tester.tap(find.widgetWithText(ChoiceChip, 'auto'));
+    await tester.tap(find.byKey(const ValueKey('pump-auto')));
     await tester.pump();
     expect(firebase.lastModeWrite, 'auto');
   });
 
-  testWidgets('auto mode shows outputs read-only', (tester) async {
+  testWidgets('auto mode shows PUMP and CHILLER read-only', (tester) async {
     final firebase = FakeRadiantFirebase(
       controlState: const ControlState(mode: 'auto'),
       monitor: const MonitorTelemetry(pumpsOn: true, mode: 'auto'),
@@ -169,14 +206,25 @@ void main() {
     );
     await pumpDashboard(tester, firebase);
 
-    expect(find.byKey(const ValueKey('compressor-switch')), findsNothing);
-    expect(find.byKey(const ValueKey('outgoing-pump-switch')), findsNothing);
-    expect(find.text('Compressor + fan'), findsOneWidget);
-    expect(find.text('Outgoing pump'), findsOneWidget);
+    expect(find.text('PUMP'), findsOneWidget);
+    expect(find.text('CHILLER'), findsOneWidget);
+
+    for (final id in ['pump', 'chiller']) {
+      expect(
+        tester.widget<OutlinedButton>(find.byKey(ValueKey('$id-on'))).onPressed,
+        isNull,
+      );
+      expect(
+        tester
+            .widget<OutlinedButton>(find.byKey(ValueKey('$id-off')))
+            .onPressed,
+        isNull,
+      );
+    }
 
     // Entering manual mode seeds the control node with the current plant
     // state, so an old manual command cannot start the compressor.
-    await tester.tap(find.widgetWithText(ChoiceChip, 'manual'));
+    await tester.tap(find.byKey(const ValueKey('pump-manual')));
     await tester.pump();
     expect(firebase.lastManualCompressorWrite, isTrue);
     expect(firebase.lastManualOutgoingPumpWrite, isFalse);
