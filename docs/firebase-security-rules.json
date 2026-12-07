@@ -45,7 +45,11 @@
         ".read": "auth != null",
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'",
+          "control": {
+            ".write": "auth != null",
+            ".validate": "(!newData.hasChildren(['mode']) || newData.child('mode').val() == 'auto' || newData.child('mode').val() == 'manual') && (!newData.hasChildren(['compressor']) || newData.child('compressor').val() == 'on' || newData.child('compressor').val() == 'off') && (!newData.hasChildren(['outgoing_pump']) || newData.child('outgoing_pump').val() == 'on' || newData.child('outgoing_pump').val() == 'off') && (!newData.hasChildren(['pumps']) || newData.child('pumps').val() == 'on' || newData.child('pumps').val() == 'off')"
+          }
         }
       }
     }

@@ -163,6 +163,12 @@ QueueHandle_t espNowQueue;
 typedef struct {
   char path[96];
   char json[512];
+  // true = PATCH (merge into the node), false = PUT (replace the node).
+  // The device-registry heartbeat MUST merge: `radiant/devices/<SYSTEM_ID>`
+  // also holds the app-written `control` child, and a PUT there deletes it
+  // every telemetry cycle (which silently dropped the dashboard out of manual
+  // mode). Telemetry/weather nodes are owned by the gateway and use PUT.
+  bool merge;
 } CloudWrite;
 
 QueueHandle_t cloudQueue = nullptr;
@@ -171,11 +177,13 @@ static const uint8_t kCloudBatchMax = 8;
 // far more than the 8 KB loopTask stack. This task owns them exclusively.
 static const uint32_t kCloudTaskStack = 20480;
 
-void enqueueCloudWrite(const String& path, const String& json) {
+void enqueueCloudWrite(const String& path, const String& json,
+                       bool merge = false) {
   if (!cloudQueue) return;
   CloudWrite item;
   strlcpy(item.path, path.c_str(), sizeof(item.path));
   strlcpy(item.json, json.c_str(), sizeof(item.json));
+  item.merge = merge;
   if (xQueueSend(cloudQueue, &item, 0) != pdTRUE) {
     Serial.println("[cloud] queue full - write dropped (newest already queued)");
   }
@@ -344,7 +352,13 @@ void cloudTask(void*) {
             break;
           }
         }
-        if (!superseded) cloud.setJson(batch[i].path, batch[i].json);
+        if (!superseded) {
+          if (batch[i].merge) {
+            cloud.updateJson(batch[i].path, batch[i].json);
+          } else {
+            cloud.setJson(batch[i].path, batch[i].json);
+          }
+        }
       }
     }
     if (n > 0) vTaskDelay(pdMS_TO_TICKS(50));  // pace the connection opens
@@ -653,14 +667,20 @@ void onControlStream(MultiPathStream stream) {
     }
   }
 
-  // Handle mode change (auto/manual)
+  // Handle mode change (auto/manual). Only accept an explicit command: a
+  // delete/empty event on the control node (for example while clearing stale
+  // data) must not silently flip a running manual session back to auto.
   if (stream.get("/mode")) {
     String newMode = stream.value;
     newMode.replace("\"", "");
     newMode.trim();
+    newMode.toLowerCase();
 
     String currentMode = getCtrlMode();
-    if (newMode != currentMode) {
+    if (newMode != "auto" && newMode != "manual") {
+      Serial.printf("[control] Ignoring invalid mode value '%s'\n",
+                    newMode.c_str());
+    } else if (newMode != currentMode) {
       Serial.printf("[control] Mode changed: '%s' -> '%s'\n",
                     currentMode.c_str(), newMode.c_str());
       setCtrlMode(newMode);
@@ -1253,9 +1273,12 @@ void loop() {
       char hbJson[256];
       serializeJson(hb, hbJson, sizeof(hbJson));
       enqueueCloudWrite(RadiantFirebaseConfig::getHeartbeatPath(), hbJson);
+      // Merge, never replace: this node also contains the app-written
+      // `control` child (mode/compressor/outgoing_pump). PUT-ing the heartbeat
+      // here deleted `control` every cycle and reverted manual mode to auto.
       enqueueCloudWrite(
         String(RadiantFirebaseConfig::getDevicesBasePath()) + "/" + SYSTEM_ID,
-        hbJson);
+        hbJson, /*merge=*/true);
     }
   }
 

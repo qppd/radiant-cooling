@@ -142,7 +142,9 @@ email/password (not anonymous) when those rules are used.
   immediately, and the normal weather+sensors path resumes automatically.
   Comfort setpoint, dew-point margin, weather threshold and DH setpoints are
   cached in NVS (`SettingsStore`) so an offline power cycle keeps the tuned
-  values; the gateway always boots in auto mode.
+  values. Manual/auto mode is intentionally not cached: the gateway restores it
+  from `devices/<SYSTEM_ID>/control` when Firebase is reachable, and runs
+  **auto** while offline.
 - **Weather**: while Wi-Fi is up the gateway picks the WeatherAPI key up from
   Firebase (config stream, plus a REST re-read while it has none, hourly
   afterwards, and straight after a failed fetch), fetches `current.json`

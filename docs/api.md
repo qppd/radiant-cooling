@@ -189,6 +189,12 @@ command cannot start the compressor unexpectedly. The gateway re-sends the
 two manual states every 60 s (and after a chiller reboot). In auto mode the
 gateway drives both outputs together with `set_pumps`.
 
+> The gateway's periodic device-registry heartbeat lives on the **parent**
+> node (`radiant/devices/<SYSTEM_ID>`), so that write is a merge (PATCH), not a
+> replace (PUT). Replacing it would delete the `control` child and drop the
+> system out of manual mode. The app may write `devices/<SYSTEM_ID>/control`;
+> the rest of the registry stays gateway-only.
+
 ## 4. Weather API (monitor board fetches; key managed by the app)
 
 The **monitor (gateway) board** fetches the current outdoor conditions
@@ -307,7 +313,9 @@ firmware.
    peer reboot self-heals. After a gateway reboot the output state is adopted
    from the chiller's telemetry and the cached DH config is re-sent.
 6. Control thresholds/DH setpoints are cached in NVS and survive an offline
-   power cycle; the gateway always boots in **auto** mode.
+   power cycle. Manual/auto mode is not stored in NVS: while the cloud link is
+   up the gateway restores it from `devices/<SYSTEM_ID>/control`, and it falls
+   back to **auto** when the control node is unreachable (offline fail-safe).
 
 ### Commands (app → plant)
 0. **Linking:** on first login (new account, or any signed-in user with no
@@ -363,7 +371,7 @@ Sensible defaults for this system:
 | `radiant/state/**`      | app                  | gateway |
 | `radiant/config/**`     | app + gateway        | app     |
 | `radiant/heartbeat/**`  | app                  | gateway |
-| `radiant/devices/**`    | app                  | gateway |
+| `radiant/devices/**`    | app                  | gateway (app may write `devices/<SYSTEM_ID>/control`) |
 
 **Ready-to-use rules:** [`firebase-security-rules.json`](firebase-security-rules.json) —
 paste the file contents into Firebase console → Realtime Database → Rules
