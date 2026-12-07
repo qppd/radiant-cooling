@@ -16,6 +16,12 @@ float HUMIDITY_SETPOINT_PCT = 55.0;
 float HUMIDITY_DEADBAND_PCT = 5.0;
 bool  systemEnabled         = true;
 
+// The gateway tells this peer which mode owns the SSR. In MANUAL the app is the
+// only writer: the local humidity hysteresis and the read-failure fail-safe are
+// suspended so the firmware cannot toggle the SSR behind the dashboard's back.
+bool  manualMode  = false;
+bool  manualOn    = false;
+
 unsigned long lastSendMs = 0;
 uint32_t seq = 0;
 float lastTempC       = -127.0f;
@@ -72,8 +78,43 @@ void handleConfig(const IncomingMessage& msg) {
   }
 }
 
+void sendState() {
+  JsonDocument payload;
+  payload["dehumidifier"] = dehumidifier.isOn() ? "on" : "off";
+  payload["mode"]         = manualMode ? "manual" : "auto";
+  sendMsg(MsgType::State, payload);
+}
+
 void handleCmd(const IncomingMessage& msg) {
   const char* cmd = msg.data["cmd"] | "";
+
+  // Mode is owned by the gateway/app. This peer never flips itself to auto:
+  // it only follows the explicit set_mode command.
+  if (strcmp(cmd, "set_mode") == 0) {
+    const String mode = msg.data["value"] | "";
+    manualMode = (mode == "manual");
+    systemEnabled = !manualMode;  // AUTO resumes the humidity loop
+    Serial.printf("[dh] mode -> %s (humidity loop %s)\n",
+                  manualMode ? "MANUAL" : "AUTO",
+                  manualMode ? "suspended" : "active");
+    sendState();
+    return;
+  }
+
+  // MANUAL mode: drive the SSR exactly as commanded by the app/gateway.
+  if (strcmp(cmd, "set_dehumidifier") == 0) {
+    if (!manualMode) {
+      Serial.println("[dh] ignoring set_dehumidifier in AUTO mode");
+      sendState();
+      return;
+    }
+    manualOn = String(msg.data["value"] | "") == "on";
+    dehumidifier.set(manualOn);
+    Serial.printf("[dh] dehumidifier %s (manual)\n", manualOn ? "ON" : "OFF");
+    sendState();
+    return;
+  }
+
   if (strcmp(cmd, "set_humidity_target") == 0) {
     HUMIDITY_SETPOINT_PCT = msg.data["value"] | HUMIDITY_SETPOINT_PCT;
     Serial.printf("[dh] set_humidity_target -> %.1f %%RH\n", HUMIDITY_SETPOINT_PCT);
@@ -82,7 +123,8 @@ void handleCmd(const IncomingMessage& msg) {
     Serial.println("[dh] enabled");
   } else if (strcmp(cmd, "disable") == 0) {
     systemEnabled = false;
-    dehumidifier.off();
+    // In MANUAL the app owns the SSR; disable only stops the auto loop.
+    if (!manualMode) dehumidifier.off();
     Serial.println("[dh] disabled");
   } else if (strcmp(cmd, "reset") == 0) {
     Serial.println("[dh] reset");
@@ -107,10 +149,11 @@ void printTestHelp() {
   Serial.println("ssr on|off|toggle     - drive the SSR output by hand");
   Serial.println("setpoint <0-100>      - set humidity setpoint %RH");
   Serial.println("deadband <0-30>       - set humidity deadband %RH");
-  Serial.println("enable | disable      - enable / disable control (disable = SSR stays off)");
+  Serial.println("enable | disable      - enable / disable AUTO humidity control");
   Serial.println("espnow                - send status frame to gateway (link test)");
   Serial.println("status                - dump current state");
   Serial.println("reboot                - restart the ESP32");
+  Serial.println("note: the gateway owns the mode; MANUAL suspends the humidity loop");
   Serial.println();
 }
 
@@ -160,14 +203,14 @@ void handleSerialCommand() {
     if (v == "on") {
       dehumidifier.on();
       Serial.println("[test] SSR -> ON (dehumidifier should run)");
-      if (systemEnabled) Serial.println("[test] note: control loop is ENABLED and may override this - send 'disable' first");
+      if (systemEnabled && !manualMode) Serial.println("[test] note: AUTO humidity loop is ENABLED and may override this - send 'disable' first");
     } else if (v == "off") {
       dehumidifier.off();
       Serial.println("[test] SSR -> OFF (dehumidifier should stop)");
     } else if (v == "toggle") {
       dehumidifier.set(!dehumidifier.isOn());
       Serial.printf("[test] SSR -> %s\n", dehumidifier.isOn() ? "ON" : "OFF");
-      if (systemEnabled) Serial.println("[test] note: control loop is ENABLED and may override this - send 'disable' first");
+      if (systemEnabled && !manualMode) Serial.println("[test] note: AUTO humidity loop is ENABLED and may override this - send 'disable' first");
     } else {
       Serial.println("[test] usage: ssr on | ssr off | ssr toggle");
     }
@@ -221,9 +264,10 @@ void handleSerialCommand() {
     Serial.printf("temp=%.1f C  humidity=%.1f %%RH  read_failures=%u  failsafe=%s\n",
                   lastTempC, lastHumidityPct, readFailures,
                   failSafeTripped ? "TRIPPED" : "clear");
-    Serial.printf("setpoint=%.1f %%RH  deadband=%.1f %%RH  control=%s  ssr=%s\n",
+    Serial.printf("setpoint=%.1f %%RH  deadband=%.1f %%RH  control=%s  mode=%s  ssr=%s\n",
                   HUMIDITY_SETPOINT_PCT, HUMIDITY_DEADBAND_PCT,
                   systemEnabled ? "enabled" : "disabled",
+                  manualMode ? "MANUAL" : "AUTO",
                   dehumidifier.isOn() ? "ON" : "OFF");
     // Compare with the gateway's `wifi` channel - both must match.
     Serial.printf("espnow channel=%u (pinned %u)  gateway=%02X:%02X:%02X:%02X:%02X:%02X\n",
@@ -272,7 +316,8 @@ void loop() {
     failSafeTripped = false;
     lastTempC       = tempC;
     lastHumidityPct = humidityPct;
-    if (systemEnabled) {
+    // MANUAL: the app owns the SSR. The local hysteresis loop must not touch it.
+    if (systemEnabled && !manualMode) {
       if (humidityPct > HUMIDITY_SETPOINT_PCT + HUMIDITY_DEADBAND_PCT) {
         dehumidifier.on();
       } else if (humidityPct < HUMIDITY_SETPOINT_PCT - HUMIDITY_DEADBAND_PCT) {
@@ -282,11 +327,13 @@ void loop() {
   } else {
     if (++readFailures >= 3 && !failSafeTripped) {
       failSafeTripped = true;
-      dehumidifier.off();
-      JsonDocument payload;
-      payload["dehumidifier"] = "off";
-      sendMsg(MsgType::State, payload);
-      Serial.println("[dh] sensor read failed x3 - dehumidifier off (fail-safe)");
+      if (!manualMode) {
+        dehumidifier.off();
+        sendState();
+        Serial.println("[dh] sensor read failed x3 - dehumidifier off (fail-safe)");
+      } else {
+        Serial.println("[dh] sensor read failed x3 - MANUAL mode, not driving SSR");
+      }
     }
   }
 
@@ -305,6 +352,7 @@ void loop() {
     payload["temp_c"]        = lastTempC;
     payload["humidity_pct"]  = lastHumidityPct;
     payload["dehumidifier"]  = dehumidifier.isOn() ? "on" : "off";
+    payload["mode"]          = manualMode ? "manual" : "auto";
     sendMsg(MsgType::Telemetry, payload);
   }
 

@@ -9,7 +9,8 @@ void SettingsStore::begin() {
   }
 }
 
-bool SettingsStore::load(ControlParams& params, DhConfig& dh) {
+bool SettingsStore::load(ControlParams& params, DhConfig& dh,
+                         ControlSnapshot& control) {
   if (!_ready) return false;
 
   bool any = false;
@@ -34,8 +35,41 @@ bool SettingsStore::load(ControlParams& params, DhConfig& dh) {
     any = true;
   }
 
+  // Persisted mode is the authority after a reboot. Only accept the two valid
+  // values; anything else leaves the compiled default ("auto") untouched.
+  if (_prefs.isKey("ctrl_mode")) {
+    String mode = _prefs.getString("ctrl_mode", "auto");
+    mode.trim();
+    mode.toLowerCase();
+    if (mode == "auto" || mode == "manual") {
+      control.mode = mode;
+      any = true;
+    }
+  }
+  if (_prefs.isKey("man_comp")) {
+    control.compressorOn = _prefs.getBool("man_comp", control.compressorOn);
+    any = true;
+  }
+  if (_prefs.isKey("man_pump")) {
+    control.outgoingPumpOn = _prefs.getBool("man_pump", control.outgoingPumpOn);
+    any = true;
+  }
+  if (_prefs.isKey("man_dh")) {
+    control.dehumidifierOn = _prefs.getBool("man_dh", control.dehumidifierOn);
+    any = true;
+  }
+  if (_prefs.isKey("man_known")) {
+    control.outputsKnown = _prefs.getBool("man_known", control.outputsKnown);
+    any = true;
+  }
+  if (_prefs.isKey("dh_known")) {
+    control.dhOutputsKnown = _prefs.getBool("dh_known", control.dhOutputsKnown);
+    any = true;
+  }
+
   _params = params;
   _dh = dh;
+  _control = control;
   return any;
 }
 
@@ -68,4 +102,27 @@ void SettingsStore::saveDh(const DhConfig& dh) {
   _prefs.putFloat("dh_db", dh.humidityDeadbandPct);
   Serial.printf("[settings] saved DH: setpoint=%.1f deadband=%.1f\n",
                 dh.humiditySetpointPct, dh.humidityDeadbandPct);
+}
+
+void SettingsStore::saveControl(const ControlSnapshot& control) {
+  if (!_ready) return;
+  if (control.mode == _control.mode &&
+      control.compressorOn == _control.compressorOn &&
+      control.outgoingPumpOn == _control.outgoingPumpOn &&
+      control.dehumidifierOn == _control.dehumidifierOn &&
+      control.outputsKnown == _control.outputsKnown &&
+      control.dhOutputsKnown == _control.dhOutputsKnown) {
+    return;
+  }
+
+  _control = control;
+  _prefs.putString("ctrl_mode", control.mode);
+  _prefs.putBool("man_comp", control.compressorOn);
+  _prefs.putBool("man_pump", control.outgoingPumpOn);
+  _prefs.putBool("man_dh", control.dehumidifierOn);
+  _prefs.putBool("man_known", control.outputsKnown);
+  _prefs.putBool("dh_known", control.dhOutputsKnown);
+  Serial.printf("[settings] saved control: mode=%s comp=%d pump=%d dh=%d\n",
+                control.mode.c_str(), control.compressorOn,
+                control.outgoingPumpOn, control.dehumidifierOn);
 }

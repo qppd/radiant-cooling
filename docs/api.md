@@ -106,7 +106,8 @@ supply/return):
   "outdoor_humidity_pct": 66.0, "weather_valid": true,
   "control_source": "weather+sensors", "dew_point_c": 18.0,
   "water_floor_c": 20.0, "pumps": "on", "compressor": "on",
-  "condenser_fan": "on", "outgoing_pump": "off", "ts": 1786119829 }
+  "condenser_fan": "on", "outgoing_pump": "off", "dehumidifier": "on",
+  "mode": "manual", "ts": 1786119829 }
 ```
 
 > With no usable weather the `outdoor_*` fields are the `-100` invalid
@@ -119,13 +120,15 @@ supply/return):
 ```json
 { "outgoing_temp_c": 16.2, "ingoing_temp_c": 16.8,
   "water_temp_c": 16.2, "compressor": "on", "condenser_fan": "on",
-  "pump1": "on", "outgoing_pump": "on", "ts": 1786119829 }
+  "pump1": "on", "outgoing_pump": "on", "mode": "manual",
+  "ts": 1786119829 }
 ```
 
 `dh` (DHT22):
 
 ```json
-{ "temp_c": 24.3, "humidity_pct": 52.0, "ts": 1786119829 }
+{ "temp_c": 24.3, "humidity_pct": 52.0, "dehumidifier": "on",
+  "mode": "manual", "ts": 1786119829 }
 ```
 
 `weather` (written by the gateway right after each WeatherAPI fetch, so the
@@ -146,9 +149,12 @@ app does not have to wait for the 5 s monitor cycle):
 
 ```json
 { "compressor": "on", "condenser_fan": "on",
-  "pump1": "on", "outgoing_pump": "on" }       // chiller
-{ "dehumidifier": "on" }                 // dh
+  "pump1": "on", "outgoing_pump": "on", "mode": "manual" }  // chiller
+{ "dehumidifier": "on", "mode": "manual" }                  // dh
 ```
+
+Each peer reports the mode it is currently obeying (`auto`/`manual`), so the
+dashboard can confirm the gateway's `set_mode` actually reached it.
 
 ### 3.3 `config/<device>` (app → firmware)
 
@@ -169,11 +175,12 @@ app does not have to wait for the 5 s monitor cycle):
 ### 3.4 `devices/<SYSTEM_ID>/control` (app -> gateway)
 
 The dashboard writes this node; the gateway streams it for immediate
-response. `mode` selects auto or manual. The two output keys are acted on
+response. `mode` selects auto or manual. The three output keys are acted on
 **only in manual mode**; auto mode uses the computed `set_pumps` command.
 
 ```json
-{ "mode": "manual", "compressor": "on", "outgoing_pump": "off" }
+{ "mode": "manual", "compressor": "on", "outgoing_pump": "off",
+  "dehumidifier": "on" }
 ```
 
 | Key | Type | Meaning |
@@ -181,13 +188,24 @@ response. `mode` selects auto or manual. The two output keys are acted on
 | `mode` | string | `auto` or `manual` |
 | `compressor` | string | Manual SSR1: compressor + condenser fan + chiller pump (`on`/`off`) |
 | `outgoing_pump` | string | Manual SSR2: outgoing pump (`on`/`off`) |
-| `pumps` | string | Legacy combined command; sets both outputs |
+| `dehumidifier` | string | Manual dehumidifier SSR on the DH peer (`on`/`off`) |
+| `pumps` | string | Legacy combined command; sets both chiller outputs |
 
-The app writes `mode`, `compressor` and `outgoing_pump` together when it
-enters manual mode, seeded with the chiller's current state, so an old manual
-command cannot start the compressor unexpectedly. The gateway re-sends the
-two manual states every 60 s (and after a chiller reboot). In auto mode the
-gateway drives both outputs together with `set_pumps`.
+The app writes `mode`, `compressor`, `outgoing_pump` and `dehumidifier`
+together when it enters manual mode, seeded with the plant's current state,
+so an old manual command cannot start a load unexpectedly. The gateway
+re-sends the mode and the three manual states every 60 s (and after a peer
+reboot), so a lost frame or peer restart cannot drop the peer back into its
+own automatic loop.
+
+**Manual is authoritative.** Mode and the three manual outputs are persisted
+in the gateway's NVS. After a gateway reboot — even with no Wi-Fi/Firebase —
+the gateway restores the saved mode and re-asserts the saved outputs instead
+of silently returning to auto. Peers never change mode themselves: they only
+follow `set_mode`, suppress their local auto/fail-safe loops while manual is
+active, and reject commands that do not match their mode (a manual chiller
+ignores `set_pumps`; an auto DH peer ignores `set_dehumidifier`). The app
+remains the only writer of mode.
 
 > The gateway's periodic device-registry heartbeat lives on the **parent**
 > node (`radiant/devices/<SYSTEM_ID>`), so that write is a merge (PATCH), not a
@@ -273,12 +291,19 @@ firmware.
 
 | Command                | Target  | Value           |
 | ---------------------- | ------- | --------------- |
-| `set_pumps`            | chiller | `"on"` / `"off"` (both outputs) |
-| `set_compressor`       | chiller | `"on"` / `"off"` (SSR1, manual) |
-| `set_outgoing_pump`    | chiller | `"on"` / `"off"` (SSR2, manual) |
+| `set_mode`             | chiller, dh | `"manual"` / `"auto"` |
+| `set_pumps`            | chiller | `"on"` / `"off"` (both outputs, **auto only**) |
+| `set_compressor`       | chiller | `"on"` / `"off"` (SSR1, manual only) |
+| `set_outgoing_pump`    | chiller | `"on"` / `"off"` (SSR2, manual only) |
+| `set_dehumidifier`     | dh      | `"on"` / `"off"` (SSR, manual only) |
 | `set_humidity_target`  | dh      | number (%RH)    |
 | `enable` / `disable`   | any     | -               |
 | `reset`                | any     | -               |
+
+Peers only obey commands that match their current mode: a chiller in manual
+mode ignores `set_pumps`, and a DH peer in auto mode ignores
+`set_dehumidifier`. `set_mode` is the single authority switch — peers never
+flip themselves to auto on their own.
 
 ## 6. Data flows
 
@@ -308,14 +333,22 @@ firmware.
 5. In **auto** mode, on a decision change the gateway sends `set_pumps`
    (both outputs) to the chiller over ESP-NOW. In **manual** mode it forwards
    `set_compressor` (SSR1: compressor + condenser fan + chiller pump) and
-   `set_outgoing_pump` (SSR2) independently. Either path **re-sends the
-   current command every 60 s** (`PUMP_CMD_RESEND_S`) so a lost frame or a
-   peer reboot self-heals. After a gateway reboot the output state is adopted
-   from the chiller's telemetry and the cached DH config is re-sent.
-6. Control thresholds/DH setpoints are cached in NVS and survive an offline
-   power cycle. Manual/auto mode is not stored in NVS: while the cloud link is
-   up the gateway restores it from `devices/<SYSTEM_ID>/control`, and it falls
-   back to **auto** when the control node is unreachable (offline fail-safe).
+   `set_outgoing_pump` (SSR2) independently, plus `set_dehumidifier` for the
+   DH peer. Either path **re-sends the current command (and `set_mode`) every
+   60 s** (`PUMP_CMD_RESEND_S`) so a lost frame or a peer reboot self-heals.
+6. Control thresholds/DH setpoints **and** the mode/manual output states are
+   cached in NVS and survive an offline power cycle. Manual mode is
+   **authoritative**: after a reboot the gateway restores the saved mode and
+   re-asserts the saved outputs rather than reverting to auto. Peers suppress
+   their local auto/fail-safe loops while manual is active, so the app — via
+   the gateway — is the only writer of the SSRs.
+7. **Tank-sensor fail-safe:** if either chiller DS18B20 reports a disconnected
+   or out-of-range value (`<= -100 C`, e.g. `-127`), the chiller latches both
+   outputs OFF and refuses remote "on" commands until a valid reading returns.
+   The gateway sees `water_temp_c <= -100` in the chiller telemetry, drops its
+   auto demand, and logs `[chiller] reports a tank-sensor fault`; the two boards
+   therefore cannot short-cycle the SSRs against each other. Fix the sensor
+   wiring/pull-ups to clear the latch.
 
 ### Commands (app → plant)
 0. **Linking:** on first login (new account, or any signed-in user with no
@@ -353,9 +386,15 @@ firmware.
   reconnect the mesh is already running, Firebase re-initialises with
   60 s → 5 min backoff, and telemetry/config resumes.
 - **State resync without the cloud:** the gateway re-sends the cached DH
-  config when the DH peer reports `status`, adopts the chiller's reported
-  output state after a gateway reboot, and periodically re-sends `set_pumps`
-  (auto) or the two manual commands.
+  config when the DH peer reports `status`, re-asserts the persisted mode and
+  manual outputs to both peers, adopts the chiller's reported output state
+  after a gateway reboot, and periodically re-sends `set_pumps` (auto) or the
+  three manual commands (manual).
+- **Manual authority:** the gateway persists `mode` + the three manual output
+  states in NVS, and the peers only follow `set_mode` — neither the gateway
+  nor a peer will revert to auto or toggle an SSR on its own while manual is
+  active. The physical reset button remains an intentional exception: it
+  commands the outputs off before restarting.
 - **Command idempotence:** `set_pumps` is idempotent, so the 60 s resend is
   safe; duplicate `config`/`cmd` frames are harmless.
 - **Unknown commands** are ignored and logged on the peer.

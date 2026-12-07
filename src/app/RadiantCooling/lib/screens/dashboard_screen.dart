@@ -61,14 +61,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
     BuildContext context,
     bool manual,
     ChillerState? state,
+    DhState? dhState,
   ) async {
     try {
       if (manual) {
         // Seed the manual outputs with the plant's live state so a stale
-        // command from an earlier session cannot start the compressor.
+        // command from an earlier session cannot start a load.
         await widget.firebase.enterManualMode(
           compressorOn: state?.compressorOn ?? false,
           outgoingPumpOn: state?.pump1On ?? false,
+          dehumidifierOn: dhState?.on ?? false,
         );
       } else {
         await widget.firebase.setMode('auto');
@@ -100,6 +102,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('Could not set pump state')));
+    }
+  }
+
+  Future<void> _toggleDehumidifier(BuildContext context, bool on) async {
+    try {
+      await widget.firebase.setDehumidifier(on);
+    } catch (_) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Could not set dehumidifier state')),
+      );
     }
   }
 
@@ -278,42 +291,80 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       stream: widget.firebase.chillerStateStream(),
                       builder: (context, chSnap) {
                         final state = chSnap.data;
-                        // In manual mode the control node is the freshest
-                        // source (the app just wrote it); in auto mode the
-                        // chiller's reported state wins.
-                        final pumpOn = manual
-                            ? (ctrl?.outgoingPumpOn ?? state?.pump1On ?? false)
-                            : (state?.pump1On ?? ctrl?.outgoingPumpOn ?? false);
-                        final chillerOn = manual
-                            ? (ctrl?.compressorOn ??
-                                  state?.compressorOn ??
-                                  false)
-                            : (state?.compressorOn ??
-                                  ctrl?.compressorOn ??
-                                  false);
-                        return Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _DeviceControl(
-                              id: 'pump',
-                              label: 'PUMP',
-                              on: pumpOn,
-                              manual: manual,
-                              onModeChanged: (wantManual) =>
-                                  _toggleMode(context, wantManual, state),
-                              onSetOn: (on) => _toggleOutgoingPump(context, on),
-                            ),
-                            const Divider(height: 24),
-                            _DeviceControl(
-                              id: 'chiller',
-                              label: 'CHILLER',
-                              on: chillerOn,
-                              manual: manual,
-                              onModeChanged: (wantManual) =>
-                                  _toggleMode(context, wantManual, state),
-                              onSetOn: (on) => _toggleCompressor(context, on),
-                            ),
-                          ],
+                        return StreamBuilder<DhState>(
+                          stream: widget.firebase.dhStateStream(),
+                          builder: (context, dhSnap) {
+                            final dh = dhSnap.data;
+                            // In manual mode the control node is the freshest
+                            // source (the app just wrote it); in auto mode the
+                            // device's reported state wins.
+                            final pumpOn = manual
+                                ? (ctrl?.outgoingPumpOn ??
+                                      state?.pump1On ??
+                                      false)
+                                : (state?.pump1On ??
+                                      ctrl?.outgoingPumpOn ??
+                                      false);
+                            final chillerOn = manual
+                                ? (ctrl?.compressorOn ??
+                                      state?.compressorOn ??
+                                      false)
+                                : (state?.compressorOn ??
+                                      ctrl?.compressorOn ??
+                                      false);
+                            final dehumidifierOn = manual
+                                ? (ctrl?.dehumidifierOn ?? dh?.on ?? false)
+                                : (dh?.on ?? ctrl?.dehumidifierOn ?? false);
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _DeviceControl(
+                                  id: 'pump',
+                                  label: 'PUMP',
+                                  on: pumpOn,
+                                  manual: manual,
+                                  onModeChanged: (wantManual) => _toggleMode(
+                                    context,
+                                    wantManual,
+                                    state,
+                                    dh,
+                                  ),
+                                  onSetOn: (on) =>
+                                      _toggleOutgoingPump(context, on),
+                                ),
+                                const Divider(height: 24),
+                                _DeviceControl(
+                                  id: 'chiller',
+                                  label: 'CHILLER',
+                                  on: chillerOn,
+                                  manual: manual,
+                                  onModeChanged: (wantManual) => _toggleMode(
+                                    context,
+                                    wantManual,
+                                    state,
+                                    dh,
+                                  ),
+                                  onSetOn: (on) =>
+                                      _toggleCompressor(context, on),
+                                ),
+                                const Divider(height: 24),
+                                _DeviceControl(
+                                  id: 'dehumidifier',
+                                  label: 'DEHUMIDIFIER',
+                                  on: dehumidifierOn,
+                                  manual: manual,
+                                  onModeChanged: (wantManual) => _toggleMode(
+                                    context,
+                                    wantManual,
+                                    state,
+                                    dh,
+                                  ),
+                                  onSetOn: (on) =>
+                                      _toggleDehumidifier(context, on),
+                                ),
+                              ],
+                            );
+                          },
                         );
                       },
                     );

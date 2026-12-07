@@ -28,13 +28,10 @@ void FirebaseSync::printNetworkDiagnostics() {
     Serial.printf("DNS Server: %s\n", WiFi.dnsIP().toString().c_str());
     Serial.printf("Signal Strength (RSSI): %d dBm\n", WiFi.RSSI());
 
-    Serial.println("\nTesting DNS resolution...");
-    IPAddress ip;
-    if (WiFi.hostByName("pool.ntp.org", ip)) {
-        Serial.printf("DNS Test: SUCCESS - pool.ntp.org resolved to %s\n", ip.toString().c_str());
-    } else {
-        Serial.println("DNS Test: FAILED - Could not resolve pool.ntp.org");
-    }
+    // NOTE: do not add a WiFi.hostByName() probe here. This runs on the 20 KB
+    // cloud task, and extra lwIP/DNS calls from this context can trip
+    // "assert failed: udp_new_ip_type (Required to lock TCPIP core
+    // functionality!)". Firebase/WeatherAPI already resolve their own hosts.
 
     Serial.printf("Free Heap: %d bytes\n", ESP.getFreeHeap());
     Serial.println("=== End Diagnostics ===\n");

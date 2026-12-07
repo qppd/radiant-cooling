@@ -87,13 +87,16 @@ flowchart TB
   detects the change and relays it to the right peer over ESP-NOW.
 - **Reconnect:** when Wi-Fi returns, the gateway refreshes weather
   immediately, re-initialises Firebase with backoff, and resumes telemetry +
-  config streaming. NVS retains the last tunable settings across an offline
-  power cycle.
+  config streaming. NVS retains the last tunable settings **and the mode +
+  manual output states** across an offline power cycle.
 
 - **Manual outputs:** in manual mode the dashboard writes `compressor`
-  (SSR1: compressor + condenser fan + chiller pump) and `outgoing_pump`
-  (SSR2) independently; auto mode keeps both outputs on the computed
-  `set_pumps` path.
+  (SSR1: compressor + condenser fan + chiller pump), `outgoing_pump` (SSR2)
+  and `dehumidifier` (DH SSR) independently; auto mode keeps both chiller
+  outputs on the computed `set_pumps` path and the DH on its humidity loop.
+  The gateway is the single mode authority: it persists the mode/outputs,
+  tells both peers with `set_mode`, and the peers suppress their local loops
+  while manual, so the app is the only writer of the SSRs.
 
 ## Notes
 

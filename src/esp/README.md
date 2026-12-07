@@ -142,9 +142,10 @@ email/password (not anonymous) when those rules are used.
   immediately, and the normal weather+sensors path resumes automatically.
   Comfort setpoint, dew-point margin, weather threshold and DH setpoints are
   cached in NVS (`SettingsStore`) so an offline power cycle keeps the tuned
-  values. Manual/auto mode is intentionally not cached: the gateway restores it
-  from `devices/<SYSTEM_ID>/control` when Firebase is reachable, and runs
-  **auto** while offline.
+  values. The **mode and the three manual output states are cached too**, so a
+  MANUAL session survives a reboot instead of silently reverting to auto; the
+  gateway re-asserts them on boot and peers suppress their own loops while
+  manual is active.
 - **Weather**: while Wi-Fi is up the gateway picks the WeatherAPI key up from
   Firebase (config stream, plus a REST re-read while it has none, hourly
   afterwards, and straight after a failed fetch), fetches `current.json`
@@ -157,23 +158,37 @@ email/password (not anonymous) when those rules are used.
   `telemetry`/`state` to Firebase, publishes its own telemetry + a retained
   heartbeat (`radiant/heartbeat/monitor`, includes the Wi-Fi channel). In
   **auto** it sends `set_pumps` on decision changes (both outputs together);
-  in **manual** it forwards the app's independent `set_compressor` and
-  `set_outgoing_pump` commands. Either way it **re-sends the current command
-  every** `PUMP_CMD_RESEND_S` (60 s) to survive a lost frame or chiller
-  reboot, and applies or forwards `radiant/config` stream changes. After a
-  gateway reboot it adopts the chiller's reported output state and re-sends
-  the cached DH config, so the two ends resynchronise without the cloud.
-  Cooling demand
+  in **manual** it forwards the app's independent `set_compressor`,
+  `set_outgoing_pump` and `set_dehumidifier` commands. Either way it
+  **re-sends the current mode and command every** `PUMP_CMD_RESEND_S` (60 s)
+  to survive a lost frame or peer reboot, and applies or forwards
+  `radiant/config` stream changes. The gateway is the single mode authority:
+  it persists mode + manual outputs in NVS and tells both peers with
+  `set_mode`, so after a reboot (even offline) it restores the same manual
+  session rather than driving the SSRs itself. It adopts the chiller's
+  reported output state and re-sends the cached DH config, so the two ends
+  resynchronise without the cloud. Cooling demand
   comes from the dehumidifier's DHT22 indoor temperature; the
   anti-condensation floor protects the coldest pipe/tank.
-- **Chiller** executes `set_pumps` (both outputs), or the manual-only
-  `set_compressor` (SSR1: compressor + condenser fan + chiller pump) and
-  `set_outgoing_pump` (SSR2). It reports a `state` message on output changes,
-  including `condenser_fan` and `outgoing_pump` aliases, and streams
-  `water_temp_c` telemetry every `TELEMETRY_S`.
-- **Dehumidifier** applies `config` (setpoint/deadband) and `cmd`
-  (`set_humidity_target`, `enable`/`disable`, `reset`), runs the 55 %%RH
-  hysteresis loop, and streams `temp_c`/`humidity_pct` telemetry. After 3
+- **Chiller** follows `set_mode`, then executes `set_pumps` (both outputs) in
+  auto, or the manual-only `set_compressor` (SSR1: compressor + condenser fan +
+  chiller pump) and `set_outgoing_pump` (SSR2). It ignores `set_pumps` while in
+  manual mode, so a stale auto frame cannot move an SSR. It reports a `state`
+  message on output/mode changes, including `condenser_fan`, `outgoing_pump`
+  and `mode`, and streams `water_temp_c` telemetry every `TELEMETRY_S`. In auto
+  mode, if either tank DS18B20 is disconnected/out of range (`<= -100 C`) it
+  latches a sensor fail-safe: both outputs are held OFF and remote "on"
+  commands are refused until a valid reading returns. In manual mode that
+  fail-safe is suspended (the app owns the outputs). The gateway mirrors the
+  reported fault and drops its auto demand, so the two boards cannot
+  short-cycle the SSRs against each other.
+- **Dehumidifier** follows `set_mode`; in auto it applies `config`
+  (setpoint/deadband) and `cmd` (`set_humidity_target`, `enable`/`disable`,
+  `reset`) and runs the 55 %%RH hysteresis loop. In manual mode it drives the
+  SSR exactly as the app commands via `set_dehumidifier` (ignoring that
+  command in auto), and suspends the humidity loop and the sensor fail-safe so
+  it cannot override the app. It reports `dehumidifier` + `mode` in its state
+  and streams `temp_c`/`humidity_pct` telemetry. In auto mode, after 3
   consecutive sensor read failures it fails safe (dehumidifier off).
 
 ## Serial test console (manual component testing)
@@ -190,10 +205,11 @@ command chain, polled at the top of `loop()`. Open the Serial Monitor at
 | `button`, `button test` | monitor | WiFi reset button (GPIO 25): one-shot read, or a 10 s press/release edge watch |
 | `wifi` | monitor | WiFi link (SSID / IP / RSSI / MAC) plus Firebase/weather state and both radio channels |
 | `wx` | monitor | WeatherAPI fetch on demand (updates the cached outdoor inputs) |
-| `mode manual\|auto` | monitor | suspend/resume auto pump control |
-| `pumps on\|off` | monitor | ESP-NOW TX to the chiller (`set_pumps`, both outputs) |
+| `mode manual\|auto` | monitor | switch mode, re-assert it to both peers, and persist it (suspends the auto loops while manual) |
+| `pumps on\|off` | monitor | ESP-NOW TX to the chiller (`set_pumps`, both outputs; auto only) |
 | `compressor on\|off` | monitor | ESP-NOW TX `set_compressor` (SSR1) |
 | `outgoing on\|off` | monitor | ESP-NOW TX `set_outgoing_pump` (SSR2) |
+| `dehumidifier on\|off` | monitor | ESP-NOW TX `set_dehumidifier` (DH SSR) |
 | `espnow chiller\|dh` | monitor | ESP-NOW ping (`cmd: ping`) - peers log `unknown cmd: ping` on arrival; TX result prints as `[espnow] tx OK -> ..` |
 | `status`, `reboot` | monitor | dump current inputs/control state, restart |
 | `temps`, `temp outgoing\|ingoing` | chiller | both tank DS18B20 sensors (out=GPIO 5, in=GPIO 18) with DISCONNECTED / 85 °C / out-of-range diagnostics |
@@ -214,7 +230,8 @@ command chain, polled at the top of `loop()`. Open the Serial Monitor at
 There is no button on the chiller or dehumidifier boards (`PINS_CONFIG.h`
 only defines the sensor/output pins) - the monitor's WiFi reset button is
 the only one. Type an unknown command to get a reminder of the
-list; the console never mutates Firebase, only local state and the
+list; the console never mutates Firebase. It changes local state (the
+monitor's `mode`/manual commands are persisted to NVS) and sends the
 peer-facing commands listed above.
 
 ## Unit tests

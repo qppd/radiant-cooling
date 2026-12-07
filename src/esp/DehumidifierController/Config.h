@@ -4,9 +4,9 @@
 
 static const char DEVICE_ID[] = "dh";
 
-// Gateway = RadiantCoolingMonitor (20:50:0D:1B:9E:F4)
-// Scanned live via `esptool read_mac` on COM3 + `wifi` console cmd.
-static const uint8_t GATEWAY_MAC[] = { 0x20, 0x50, 0x0D, 0x1B, 0x9E, 0xF4 };
+// Gateway = RadiantCoolingMonitor (70:4B:CA:17:3E:A8, scanned on COM8)
+// Scanned live via `esptool read_mac` on COM8 + the gateway `wifi` console cmd.
+static const uint8_t GATEWAY_MAC[] = { 0x70, 0x4B, 0xCA, 0x17, 0x3E, 0xA8 };
 static const uint8_t TELEMETRY_S = 5;
 
 // ESP-NOW channel this peer pins its radio to. It never joins an AP, so

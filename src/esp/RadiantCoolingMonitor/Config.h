@@ -9,7 +9,10 @@ static const char SYSTEM_ID[] = "RADIANT-001";
 static const char WIFI_AP_NAME[] = "RadiantCooling-AP";
 static const uint16_t WIFI_RESET_HOLD_MS = 3000;
 
-static const uint8_t PEER_CHILLER[] = { 0x20, 0x50, 0x0d, 0x1b, 0x9e, 0x48 };
+// WaterChillerController = 68:09:47:9B:1A:AC (COM3)
+// DehumidifierController = 70:4B:CA:17:39:F8
+//static const uint8_t PEER_CHILLER[] = { 0x20, 0x50, 0x0d, 0x1b, 0x9e, 0x48 };
+static const uint8_t PEER_CHILLER[] = { 0x68, 0x09, 0x47, 0x9B, 0x1A, 0xAC };
 static const uint8_t PEER_DEHUM[]   = { 0x70, 0x4B, 0xCA, 0x17, 0x39, 0xF8 };
 
 static const char   WEATHER_LOCATION[] = "Manila";
@@ -31,7 +34,7 @@ static const uint8_t IDX_SUPPLY = 0;
 static const uint8_t IDX_RETURN = 1;
 
 static const uint8_t TEMP_COUNT  = 4;
-static const uint8_t TELEMETRY_S = 5;
+static const uint8_t TELEMETRY_S = 30;
 
 // ── Offline-first networking ─────────────────────────────────────────────
 // The gateway is a local controller first and a cloud gateway second: losing

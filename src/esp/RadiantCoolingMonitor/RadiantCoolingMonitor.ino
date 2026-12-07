@@ -85,6 +85,18 @@ bool manualOutgoingPumpOn = false;
 bool manualOutputsKnown = false;
 bool manualCmdPending = false;   // assert manual outputs after a mode change
 bool autoSyncPending = false;    // force one set_pumps when returning to auto
+// Dehumidifier manual output (SSR on the DH peer). The DH board runs its own
+// humidity hysteresis in auto mode; in manual mode the app is the only writer.
+bool dhDehumidifierOn = false;
+bool dhOutputsKnown = false;
+bool manualDehumidifierOn = false;
+bool manualDhKnown = false;
+unsigned long lastDhCmdMs = 0;
+unsigned long lastManualWriteMs = 0;  // last app manual-output write
+// The chiller latches its own fail-safe and refuses "on" while a tank sensor is
+// disconnected. Mirror that here so auto mode stops demanding cooling (and the
+// dashboard does not alternate pumps on/off while the chiller stays off).
+bool chillerWaterFault = false;
 
 // Written by the cloud task and read by loop()/the serial console.
 volatile bool cloudOnlineFlag = false;
@@ -424,6 +436,51 @@ void sendOutgoingPumpCmd(bool on) {
   Serial.printf("[gateway] cmd chiller: set_outgoing_pump %s\n", on ? "on" : "off");
 }
 
+// Manual-mode dehumidifier SSR (on the DH peer).
+void sendDehumidifierCmd(bool on) {
+  JsonDocument payload;
+  payload["cmd"]   = "set_dehumidifier";
+  payload["value"] = on ? "on" : "off";
+  sendTo(PEER_DEHUM, MsgType::Cmd, payload);
+  lastDhCmdMs = millis();
+  Serial.printf("[gateway] cmd dh: set_dehumidifier %s\n", on ? "on" : "off");
+}
+
+// Tell a peer which mode owns its outputs. The gateway is the only writer of
+// mode; peers use this flag to suppress their local automatic/fail-safe loops
+// while MANUAL is active, so they cannot toggle the SSRs behind the app's back.
+void sendChillerModeCmd() {
+  JsonDocument payload;
+  payload["cmd"]   = "set_mode";
+  payload["value"] = getCtrlMode() == "manual" ? "manual" : "auto";
+  sendTo(PEER_CHILLER, MsgType::Cmd, payload);
+  Serial.printf("[gateway] cmd chiller: set_mode %s\n",
+                payload["value"].as<const char*>());
+}
+
+void sendDhModeCmd() {
+  JsonDocument payload;
+  payload["cmd"]   = "set_mode";
+  payload["value"] = getCtrlMode() == "manual" ? "manual" : "auto";
+  sendTo(PEER_DEHUM, MsgType::Cmd, payload);
+  Serial.printf("[gateway] cmd dh: set_mode %s\n",
+                payload["value"].as<const char*>());
+}
+
+// Remember the app's mode + manual output commands in NVS. This is what keeps
+// MANUAL authoritative across a reboot/offline power cycle instead of letting
+// the firmware fall back to auto on its own.
+void persistControl() {
+  ControlSnapshot snap;
+  snap.mode             = getCtrlMode() == "manual" ? "manual" : "auto";
+  snap.compressorOn     = manualCompressorOn;
+  snap.outgoingPumpOn   = manualOutgoingPumpOn;
+  snap.dehumidifierOn   = manualDehumidifierOn;
+  snap.outputsKnown     = manualOutputsKnown;
+  snap.dhOutputsKnown   = manualDhKnown;
+  settings.saveControl(snap);
+}
+
 // Resend the cached dehumidifier settings. The DH peer keeps them in RAM, so
 // this runs after either board reboots (and does not need Firebase).
 void sendDhConfig() {
@@ -462,6 +519,16 @@ void syncChillerPumps(const JsonDocument& data) {
   }
 }
 
+// Track the DH peer's reported SSR state. In auto this is informational (the
+// DH board runs its own humidity loop); in manual it is only used for the
+// dashboard, because the app's command remains the authority.
+void syncDhOutput(const JsonDocument& data) {
+  const char* dehum = data["dehumidifier"] | "";
+  if (dehum[0] == '\0') return;
+  dhDehumidifierOn = strcmp(dehum, "on") == 0;
+  dhOutputsKnown = true;
+}
+
 void handleMessage(const uint8_t* mac, const uint8_t* data, size_t len) {
   if (len == 0 || len > 250 || !espNowQueue) return;
   EspNowRxPacket pkt;
@@ -481,6 +548,7 @@ void handleIncoming(IncomingMessage& msg) {
     if (msg.src == "dh") {
       inputs.indoorTempC       = msg.data["temp_c"] | -100.0f;
       inputs.indoorHumidityPct = msg.data["humidity_pct"] | 0.0f;
+      syncDhOutput(msg.data);
       // Confirm the cached config once the peer is actually talking to us
       // (the copy sent right after a stream update may have been lost while
       // the DH board was still booting).
@@ -489,7 +557,15 @@ void handleIncoming(IncomingMessage& msg) {
         dhConfigDirty = false;
       }
     } else if (msg.src == "chiller") {
-      inputs.waterTempC = msg.data["water_temp_c"] | -100.0f;
+      const float waterC = msg.data["water_temp_c"] | -100.0f;
+      inputs.waterTempC = waterC;
+      const bool faultNow = !(waterC > kTempValidLoC && waterC < kTempValidHiC);
+      if (faultNow != chillerWaterFault) {
+        chillerWaterFault = faultNow;
+        Serial.println(faultNow
+            ? "[chiller] reports a tank-sensor fault - holding pumps OFF"
+            : "[chiller] tank sensors healthy - cooling allowed");
+      }
       syncChillerPumps(msg.data);
     }
 
@@ -503,6 +579,7 @@ void handleIncoming(IncomingMessage& msg) {
     }
   } else if (msg.type == MsgType::State) {
     if (msg.src == "chiller") syncChillerPumps(msg.data);
+    else if (msg.src == "dh") syncDhOutput(msg.data);
 
     if (cloudOnlineFlag) {
       String path = String(RadiantFirebaseConfig::getStateBasePath()) + "/" + msg.src;
@@ -513,6 +590,7 @@ void handleIncoming(IncomingMessage& msg) {
   } else if (msg.type == MsgType::Status) {
     // A peer rebooted (or just came up): restore the state it cannot know.
     if (msg.src == "chiller") {
+      sendChillerModeCmd();
       if (getCtrlMode() == "manual" && manualOutputsKnown) {
         sendCompressorCmd(manualCompressorOn);
         sendOutgoingPumpCmd(manualOutgoingPumpOn);
@@ -520,6 +598,10 @@ void handleIncoming(IncomingMessage& msg) {
         sendPumpCmd(pumpsOn);
       }
     } else if (msg.src == "dh") {
+      sendDhModeCmd();
+      if (getCtrlMode() == "manual" && manualDhKnown) {
+        sendDehumidifierCmd(manualDehumidifierOn);
+      }
       sendDhConfig();
     }
   }
@@ -625,10 +707,15 @@ void onControlStream(MultiPathStream stream) {
       manualCmdPending = true;
       pumpsOn = on;
       pumpCmdPending = false;
+      lastManualWriteMs = millis();
+      persistControl();
       if (getCtrlMode() == "manual") {
         Serial.printf("[control] both outputs %s commanded from dashboard\n",
                       on ? "ON" : "OFF");
-        sendPumpCmd(on);
+        // set_pumps is ignored by the chiller while MANUAL is active, so use
+        // the two per-output commands the manual mode is defined by.
+        sendCompressorCmd(on);
+        sendOutgoingPumpCmd(on);
       }
     }
   }
@@ -642,6 +729,8 @@ void onControlStream(MultiPathStream stream) {
       manualOutputsKnown = true;
       manualCmdPending = true;
       chillerCompressorOn = on;
+      lastManualWriteMs = millis();
+      persistControl();
       if (getCtrlMode() == "manual") {
         Serial.printf("[control] compressor + fan %s commanded from dashboard\n",
                       on ? "ON" : "OFF");
@@ -659,10 +748,31 @@ void onControlStream(MultiPathStream stream) {
       manualOutputsKnown = true;
       manualCmdPending = true;
       chillerOutgoingPumpOn = on;
+      lastManualWriteMs = millis();
+      persistControl();
       if (getCtrlMode() == "manual") {
         Serial.printf("[control] outgoing pump %s commanded from dashboard\n",
                       on ? "ON" : "OFF");
         sendOutgoingPumpCmd(on);
+      }
+    }
+  }
+
+  // Manual mode: dehumidifier SSR on the DH peer.
+  if (stream.get("/dehumidifier")) {
+    bool ok = false;
+    const bool on = parseSwitchValue(stream.value, ok);
+    if (ok) {
+      manualDehumidifierOn = on;
+      manualDhKnown = true;
+      manualCmdPending = true;
+      dhDehumidifierOn = on;
+      lastManualWriteMs = millis();
+      persistControl();
+      if (getCtrlMode() == "manual") {
+        Serial.printf("[control] dehumidifier %s commanded from dashboard\n",
+                      on ? "ON" : "OFF");
+        sendDehumidifierCmd(on);
       }
     }
   }
@@ -686,18 +796,31 @@ void onControlStream(MultiPathStream stream) {
       setCtrlMode(newMode);
 
       if (newMode == "manual") {
-        // Adopt what the plant is currently doing. The app writes the same
-        // two states together with the mode switch, so stale commands from an
-        // earlier manual session cannot start the compressor unexpectedly.
-        manualCompressorOn = chillerCompressorOn;
-        manualOutgoingPumpOn = chillerOutgoingPumpOn;
-        manualOutputsKnown = chillerOutputsKnown;
-        manualCmdPending = false;
+        // The app writes the output states together with the mode switch. If
+        // those events arrived first, keep them; otherwise adopt what the
+        // plant is currently doing so a stale command from an earlier session
+        // cannot start the compressor unexpectedly.
+        const bool freshManualCmd = lastManualWriteMs != 0 &&
+                                    millis() - lastManualWriteMs < 2000UL;
+        if (!freshManualCmd) {
+          manualCompressorOn   = chillerCompressorOn;
+          manualOutgoingPumpOn = chillerOutgoingPumpOn;
+          manualOutputsKnown   = chillerOutputsKnown;
+          manualDehumidifierOn = dhDehumidifierOn;
+          manualDhKnown        = dhOutputsKnown;
+        }
+        manualCmdPending = manualOutputsKnown || manualDhKnown;
         Serial.println("[control] Switched to MANUAL mode");
       } else {
         autoSyncPending = true;
         Serial.println("[control] Switched to AUTO mode");
       }
+
+      // Tell both peers who owns the outputs. Peers suppress their local
+      // automatic/fail-safe loops while MANUAL is active.
+      sendChillerModeCmd();
+      sendDhModeCmd();
+      persistControl();
     }
   }
 
@@ -792,6 +915,7 @@ void printTestHelp() {
   Serial.println("pumps on|off          - send combined set_pumps to chiller (ESP-NOW TX test)");
   Serial.println("compressor on|off     - send SSR1 compressor + condenser fan cmd");
   Serial.println("outgoing on|off       - send SSR2 outgoing pump cmd");
+  Serial.println("dehumidifier on|off   - send DH SSR cmd");
   Serial.println("espnow chiller|dh     - send test ping over ESP-NOW");
   Serial.println("status                - dump current inputs / control state");
   Serial.println("reboot                - restart the ESP32");
@@ -929,12 +1053,17 @@ void handleSerialCommand() {
         manualCompressorOn = chillerCompressorOn;
         manualOutgoingPumpOn = chillerOutgoingPumpOn;
         manualOutputsKnown = chillerOutputsKnown;
-        manualCmdPending = false;
+        manualDehumidifierOn = dhDehumidifierOn;
+        manualDhKnown = dhOutputsKnown;
+        manualCmdPending = manualOutputsKnown || manualDhKnown;
         Serial.println("[test] mode -> manual (auto pump control suspended)");
       } else {
         autoSyncPending = true;
         Serial.println("[test] mode -> auto");
       }
+      sendChillerModeCmd();
+      sendDhModeCmd();
+      persistControl();
     } else {
       Serial.println("[test] usage: mode manual | mode auto");
     }
@@ -949,8 +1078,12 @@ void handleSerialCommand() {
       manualOutgoingPumpOn = on;
       manualOutputsKnown = true;
       pumpCmdPending = false;
-      sendPumpCmd(on);
-      if (getCtrlMode() != "manual") {
+      persistControl();
+      if (getCtrlMode() == "manual") {
+        sendCompressorCmd(on);
+        sendOutgoingPumpCmd(on);
+      } else {
+        sendPumpCmd(on);
         Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
       }
     } else {
@@ -965,6 +1098,7 @@ void handleSerialCommand() {
       manualCompressorOn = on;
       manualOutputsKnown = true;
       chillerCompressorOn = on;
+      persistControl();
       sendCompressorCmd(on);
       if (getCtrlMode() != "manual") {
         Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
@@ -981,12 +1115,30 @@ void handleSerialCommand() {
       manualOutgoingPumpOn = on;
       manualOutputsKnown = true;
       chillerOutgoingPumpOn = on;
+      persistControl();
       sendOutgoingPumpCmd(on);
       if (getCtrlMode() != "manual") {
         Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
       }
     } else {
       Serial.println("[test] usage: outgoing on | outgoing off");
+    }
+
+  } else if (cmd.startsWith("dehumidifier ")) {
+    String v = cmd.substring(13);
+    v.trim();
+    if (v == "on" || v == "off") {
+      bool on = (v == "on");
+      manualDehumidifierOn = on;
+      manualDhKnown = true;
+      dhDehumidifierOn = on;
+      persistControl();
+      sendDehumidifierCmd(on);
+      if (getCtrlMode() != "manual") {
+        Serial.println("[test] note: mode is AUTO - DH humidity loop may override this; send 'mode manual' first");
+      }
+    } else {
+      Serial.println("[test] usage: dehumidifier on | dehumidifier off");
     }
 
   } else if (cmd.startsWith("espnow ")) {
@@ -1023,6 +1175,9 @@ void handleSerialCommand() {
                   inputs.outdoorTempC, inputs.outdoorDewPointC);
     Serial.printf("setpoint=%.1f C  dewpoint_margin=%.1f C  weather_cool=%.1f C\n",
                   params.comfortSetpointC, params.dewPointMarginC, params.weatherCoolTempC);
+    Serial.printf("manual: comp=%d pump=%d dh=%d (known comp=%d dh=%d)\n",
+                  manualCompressorOn, manualOutgoingPumpOn, manualDehumidifierOn,
+                  manualOutputsKnown, manualDhKnown);
     Serial.printf("wifi=%s  ip=%s  espnow_ch=%u\n",
                   wifi.connected() ? "up" : "down",
                   wifi.localIP().c_str(),
@@ -1048,13 +1203,26 @@ void setup() {
 
   // Load the last settings received from the app so an offline power cycle
   // keeps the tuned values instead of reverting to the compiled defaults.
+  // The mode + manual outputs are restored too: an app-selected MANUAL session
+  // must survive a reboot instead of the firmware silently returning to auto.
   settings.begin();
-  settings.load(params, dhConfig);
+  ControlSnapshot savedControl;
+  settings.load(params, dhConfig, savedControl);
+  if (savedControl.mode == "auto" || savedControl.mode == "manual") {
+    setCtrlMode(savedControl.mode);
+  }
+  manualCompressorOn   = savedControl.compressorOn;
+  manualOutgoingPumpOn = savedControl.outgoingPumpOn;
+  manualDehumidifierOn = savedControl.dehumidifierOn;
+  manualOutputsKnown   = savedControl.outputsKnown;
+  manualDhKnown        = savedControl.dhOutputsKnown;
+  pumpCmdPending       = getCtrlMode() != "manual";
   Serial.printf("[settings] setpoint=%.1f margin=%.1f weather_cool=%.1f | "
-                "DH %.1f%%/%.1f%%\n",
+                "DH %.1f%%/%.1f%% | mode=%s\n",
                 params.comfortSetpointC, params.dewPointMarginC,
                 params.weatherCoolTempC,
-                dhConfig.humiditySetpointPct, dhConfig.humidityDeadbandPct);
+                dhConfig.humiditySetpointPct, dhConfig.humidityDeadbandPct,
+                getCtrlMode().c_str());
 
   beginCeilings();
 
@@ -1071,7 +1239,20 @@ void setup() {
 
   // Fail-safe before any blocking provisioning step: never leave the chiller
   // running while this gateway is unreachable. loop() re-sends as needed.
-  sendPumpCmd(false);
+  // In MANUAL mode the app owns the outputs, so restore the persisted manual
+  // state instead of forcing the plant off (the firmware must not toggle the
+  // SSRs behind the app's back).
+  sendChillerModeCmd();
+  sendDhModeCmd();
+  if (getCtrlMode() == "manual") {
+    if (manualOutputsKnown) {
+      sendCompressorCmd(manualCompressorOn);
+      sendOutgoingPumpCmd(manualOutgoingPumpOn);
+    }
+    if (manualDhKnown) sendDehumidifierCmd(manualDehumidifierOn);
+  } else {
+    sendPumpCmd(false);
+  }
 
   // Best effort only. With saved credentials this returns immediately and the
   // association runs in the background; a failure never reboots the board.
@@ -1096,10 +1277,17 @@ void loop() {
   handleSerialCommand(); // manual component test console (Serial.readStringUntil)
 
   // Re-provisioning: stop the plant before erasing credentials + rebooting.
+  // This is an explicit physical action (button held), so it overrides manual.
   if (wifi.resetRequested(WIFI_RESET_HOLD_MS)) {
-    Serial.println("[wifi] reset button held - pumps OFF, then re-provisioning");
+    Serial.println("[wifi] reset button held - outputs OFF, then re-provisioning");
     pumpsOn = false;
-    sendPumpCmd(false);
+    if (getCtrlMode() == "manual") {
+      sendCompressorCmd(false);
+      sendOutgoingPumpCmd(false);
+      sendDehumidifierCmd(false);
+    } else {
+      sendPumpCmd(false);
+    }
     delay(500);
     wifi.restart();
   }
@@ -1183,7 +1371,18 @@ void loop() {
 
   // Only auto-control the outputs when in auto mode (or no mode set yet).
   if (mode != "manual") {
-    if (autoSyncPending || d.pumpsOn != pumpsOn) {
+    if (chillerWaterFault) {
+      // The chiller has latched its own sensor fail-safe and refuses "on", so
+      // mirror it: drop the auto demand once instead of retrying every cycle
+      // (which made the dashboard alternate pumps on/off while the relays
+      // stayed off).
+      if (pumpsOn || autoSyncPending) {
+        pumpsOn = false;
+        autoSyncPending = false;
+        pumpCmdPending = false;
+        sendPumpCmd(false);
+      }
+    } else if (autoSyncPending || d.pumpsOn != pumpsOn) {
       pumpsOn = d.pumpsOn;
       autoSyncPending = false;
       pumpCmdPending = false;
@@ -1192,11 +1391,16 @@ void loop() {
 
     // Send the first command after boot, then re-send the current state every
     // minute. `set_pumps` is idempotent on the chiller; this recovers a command
-    // lost during a Wi-Fi scan or a chiller reboot.
+    // lost during a Wi-Fi scan or a chiller reboot. The mode is re-asserted too
+    // so a peer that missed the auto transition cannot keep ignoring set_pumps.
     if (pumpCmdPending) {
       pumpCmdPending = false;
+      sendChillerModeCmd();
+      sendDhModeCmd();
       sendPumpCmd(pumpsOn);
     } else if (millis() - lastPumpCmdMs >= PUMP_CMD_RESEND_S * 1000UL) {
+      sendChillerModeCmd();
+      sendDhModeCmd();
       sendPumpCmd(pumpsOn);
     }
   } else if (manualCmdPending) {
@@ -1206,11 +1410,24 @@ void loop() {
       sendCompressorCmd(manualCompressorOn);
       sendOutgoingPumpCmd(manualOutgoingPumpOn);
     }
-  } else if (manualOutputsKnown &&
-             millis() - lastPumpCmdMs >= PUMP_CMD_RESEND_S * 1000UL) {
-    // Keep the two outputs alive even if one ESP-NOW frame was lost.
-    sendCompressorCmd(manualCompressorOn);
-    sendOutgoingPumpCmd(manualOutgoingPumpOn);
+    if (manualDhKnown) sendDehumidifierCmd(manualDehumidifierOn);
+  } else {
+    // Keep the manual outputs alive even if one ESP-NOW frame was lost. The
+    // mode is re-asserted so a peer that rebooted mid-session cannot fall back
+    // to its own automatic loop.
+    const bool chillerDue = manualOutputsKnown &&
+        millis() - lastPumpCmdMs >= PUMP_CMD_RESEND_S * 1000UL;
+    const bool dhDue = manualDhKnown &&
+        millis() - lastDhCmdMs >= PUMP_CMD_RESEND_S * 1000UL;
+    if (chillerDue || dhDue) {
+      sendChillerModeCmd();
+      sendDhModeCmd();
+      if (manualOutputsKnown) {
+        sendCompressorCmd(manualCompressorOn);
+        sendOutgoingPumpCmd(manualOutgoingPumpOn);
+      }
+      if (manualDhKnown) sendDehumidifierCmd(manualDehumidifierOn);
+    }
   }
 
   static int lastControlSource = -1;
@@ -1254,6 +1471,9 @@ void loop() {
       tel["compressor"]     = chillerCompressorOn ? "on" : "off";
       tel["condenser_fan"]  = chillerCompressorOn ? "on" : "off";
       tel["outgoing_pump"]  = chillerOutgoingPumpOn ? "on" : "off";
+      tel["dehumidifier"]   = (mode == "manual" ? manualDehumidifierOn
+                                                : dhDehumidifierOn)
+                                  ? "on" : "off";
       tel["mode"]           = mode.length() > 0 ? mode : "auto";
       tel["ts"]             = nowUnix();
       char json[512];

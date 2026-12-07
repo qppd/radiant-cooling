@@ -21,16 +21,16 @@ flowchart TD
     G --> H
     H --> M{"Manual mode?"}
     M -->|No (auto)| I{"Decision changed OR<br/>60 s resend due?"}
-    M -->|Yes| N["Send set_compressor + set_outgoing_pump<br/>(on app command / 60 s resend)"]
-    I -->|Yes| J["Send set_pumps to chiller"]
+    M -->|Yes| N["Send set_mode + set_compressor +<br/>set_outgoing_pump + set_dehumidifier<br/>(on app command / 60 s resend)"]
+    I -->|Yes| J["Send set_mode + set_pumps to chiller"]
     I -->|No| K{"Firebase ready?"}
     J --> K
     N --> K
     K -->|Yes| L["Write telemetry/heartbeat +<br/>process radiant/config stream"]
-    K -->|No| M["Skip cloud writes - keep controlling locally"]
-    L --> N["Offline: retry Wi-Fi every 60 s;<br/>Firebase backoff 60 s to 5 min"]
-    M --> N
-    N --> C
+    K -->|No| P["Skip cloud writes - keep controlling locally"]
+    L --> R["Offline: retry Wi-Fi every 60 s;<br/>Firebase backoff 60 s to 5 min"]
+    P --> R
+    R --> C
 ```
 
 ### 1b. Peer loop (`WaterChillerController`, `DehumidifierController`)
@@ -39,13 +39,16 @@ flowchart TD
 flowchart TD
     A["Start"] --> B["Init hardware + ESP-NOW (register gateway)"]
     B --> C["Read sensors"]
-    C --> D["Run control logic"]
-    D --> E["Update outputs (SSR: pumps / dehumidifier)"]
-    E --> F["Send telemetry/state to gateway over ESP-NOW"]
-    F --> G{"ESP-NOW message received?"}
-    G -->|cmd/config| H["Apply command / update configuration"]
-    G -->|No| C
-    H --> C
+    C --> D{"Manual mode?"}
+    D -->|No (auto)| E["Run local control logic"]
+    D -->|Yes| F["Skip local auto/fail-safe loop<br/>(app owns the SSR)"]
+    E --> G["Update outputs (SSR: pumps / dehumidifier)"]
+    F --> G
+    G --> H["Send telemetry/state to gateway over ESP-NOW"]
+    H --> I{"ESP-NOW message received?"}
+    I -->|set_mode / cmd / config| J["Apply command / update configuration"]
+    I -->|No| C
+    J --> C
 ```
 
 ## 2. Water Pump Control Logic (computed on the gateway)
@@ -88,8 +91,11 @@ flowchart TD
 
 **Manual mode:** the gateway does not run the decision above. It forwards
 the app's independent `set_compressor` (SSR1: compressor + condenser fan +
-chiller pump) and `set_outgoing_pump` (SSR2) commands, and re-sends them
-every 60 s.
+chiller pump), `set_outgoing_pump` (SSR2) and `set_dehumidifier` (DH SSR)
+commands, and re-sends them plus `set_mode` every 60 s. The mode and the three
+manual states are persisted in NVS, so a reboot restores the same manual
+session instead of falling back to auto. Peers suppress their local loops
+while manual, so the app is the only writer of the SSRs.
 
 ## 4. Offline / Sensor-Only Control Path
 
@@ -132,7 +138,7 @@ flowchart TD
 
 - **No reboot on network loss** — `WifiProvisioner` retries in background every 60 s
 - **ESP-NOW always works** — radio pinned to fixed channel while AP missing
-- **Config survives power cycle** — NVS caches comfort setpoint, dew-point margin, weather threshold, DH setpoints
+- **Config survives power cycle** — NVS caches comfort setpoint, dew-point margin, weather threshold, DH setpoints, **and the mode + manual output states**
 - **Auto-recovery** — on Wi-Fi restore: weather fetched immediately, Firebase streams resume, control returns to weather+sensors
 - **Fail-safe** — unknown dew point or pipe temp → pumps OFF (condensation protection)
 
@@ -144,17 +150,23 @@ also sent to the gateway for the chiller dew-point computation.
 
 ```mermaid
 flowchart TD
-    A["Read DHT22 temperature + humidity"] --> B{"Humidity &gt; 55% + deadband?"}
+    A["Read DHT22 temperature + humidity"] --> M{"Manual mode?"}
+    M -->|Yes| H["Drive SSR exactly as commanded<br/>(set_dehumidifier); loop + fail-safe suspended"]
+    M -->|No| B{"Humidity &gt; 55% + deadband?"}
     B -->|Yes| C["Dehumidifier ON (SSR)"]
     B -->|No| D{"Humidity &lt; 55% - deadband?"}
     D -->|Yes| E["Dehumidifier OFF"]
     D -->|No| F["Keep current state (hysteresis)"]
-    C --> G["Send telemetry to gateway (temp, humidity, state)"]
+    C --> G["Send telemetry to gateway (temp, humidity, state, mode)"]
     E --> G
     F --> G
+    H --> G
 ```
 
-> Setpoint 55 %RH, deadband 5 %RH by default (tunable via `config/dh`).
+> Setpoint 55 %RH, deadband 5 %RH by default (tunable via `config/dh`). The
+> gateway's `set_mode` decides who owns the SSR: in **auto** the loop above
+> runs (and `set_dehumidifier` is ignored); in **manual** the app drives it and
+> the loop/fail-safe stay out of the way.
 
 ## Notes
 

@@ -119,7 +119,7 @@ void main() {
     expect(find.text('—'), findsWidgets);
   });
 
-  testWidgets('manual mode exposes PUMP and CHILLER ON/OFF controls', (
+  testWidgets('manual mode exposes PUMP, CHILLER and DEHUMIDIFIER controls', (
     tester,
   ) async {
     final firebase = FakeRadiantFirebase(
@@ -128,11 +128,13 @@ void main() {
         mode: 'manual',
         compressorOn: true,
         outgoingPumpOn: false,
+        dehumidifierOn: true,
       ),
       // ...versus the gateway's last telemetry snapshot.
       monitor: const MonitorTelemetry(pumpsOn: false, mode: 'auto'),
       heartbeat: const Heartbeat(online: true, deviceId: 'RADIANT-001'),
       chillerState: const ChillerState(compressorOn: false, pump1On: true),
+      dhState: const DhState(on: false),
     );
     await pumpDashboard(tester, firebase);
 
@@ -148,6 +150,12 @@ void main() {
           .selected,
       isTrue,
     );
+    expect(
+      tester
+          .widget<ChoiceChip>(find.byKey(const ValueKey('dehumidifier-manual')))
+          .selected,
+      isTrue,
+    );
 
     expect(
       tester.widget<Text>(find.byKey(const ValueKey('pump-state'))).data,
@@ -157,8 +165,14 @@ void main() {
       tester.widget<Text>(find.byKey(const ValueKey('chiller-state'))).data,
       'ON',
     );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dehumidifier-state')))
+          .data,
+      'ON',
+    );
 
-    // PUMP is off, so ON is offered; CHILLER is on, so OFF is offered.
+    // PUMP is off, so ON is offered; CHILLER and DEHUMIDIFIER are on, so OFF.
     expect(
       tester
           .widget<OutlinedButton>(find.byKey(const ValueKey('pump-on')))
@@ -183,6 +197,20 @@ void main() {
           .onPressed,
       isNotNull,
     );
+    expect(
+      tester
+          .widget<OutlinedButton>(find.byKey(const ValueKey('dehumidifier-on')))
+          .onPressed,
+      isNull,
+    );
+    expect(
+      tester
+          .widget<OutlinedButton>(
+            find.byKey(const ValueKey('dehumidifier-off')),
+          )
+          .onPressed,
+      isNotNull,
+    );
 
     await tester.tap(find.byKey(const ValueKey('chiller-off')));
     await tester.pump();
@@ -192,24 +220,32 @@ void main() {
     await tester.pump();
     expect(firebase.lastOutgoingPumpWrite, isTrue);
 
+    await tester.tap(find.byKey(const ValueKey('dehumidifier-off')));
+    await tester.pump();
+    expect(firebase.lastDehumidifierWrite, isFalse);
+
     await tester.tap(find.byKey(const ValueKey('pump-auto')));
     await tester.pump();
     expect(firebase.lastModeWrite, 'auto');
   });
 
-  testWidgets('auto mode shows PUMP and CHILLER read-only', (tester) async {
+  testWidgets('auto mode shows PUMP, CHILLER and DEHUMIDIFIER read-only', (
+    tester,
+  ) async {
     final firebase = FakeRadiantFirebase(
       controlState: const ControlState(mode: 'auto'),
       monitor: const MonitorTelemetry(pumpsOn: true, mode: 'auto'),
       heartbeat: const Heartbeat(online: true, deviceId: 'RADIANT-001'),
       chillerState: const ChillerState(compressorOn: true, pump1On: false),
+      dhState: const DhState(on: false),
     );
     await pumpDashboard(tester, firebase);
 
     expect(find.text('PUMP'), findsOneWidget);
     expect(find.text('CHILLER'), findsOneWidget);
+    expect(find.text('DEHUMIDIFIER'), findsOneWidget);
 
-    for (final id in ['pump', 'chiller']) {
+    for (final id in ['pump', 'chiller', 'dehumidifier']) {
       expect(
         tester.widget<OutlinedButton>(find.byKey(ValueKey('$id-on'))).onPressed,
         isNull,
@@ -223,11 +259,12 @@ void main() {
     }
 
     // Entering manual mode seeds the control node with the current plant
-    // state, so an old manual command cannot start the compressor.
+    // state, so an old manual command cannot start a load.
     await tester.tap(find.byKey(const ValueKey('pump-manual')));
     await tester.pump();
     expect(firebase.lastManualCompressorWrite, isTrue);
     expect(firebase.lastManualOutgoingPumpWrite, isFalse);
+    expect(firebase.lastManualDehumidifierWrite, isFalse);
     expect(firebase.lastModeWrite, 'manual');
   });
 

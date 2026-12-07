@@ -31,9 +31,9 @@ Future<void> _loadRealFonts() async {
 }
 
 ThemeData _theme() => ThemeData(
-      colorScheme: ColorScheme.fromSeed(seedColor: Colors.cyan),
-      useMaterial3: true,
-    );
+  colorScheme: ColorScheme.fromSeed(seedColor: Colors.cyan),
+  useMaterial3: true,
+);
 
 void _setPhone(WidgetTester tester) {
   tester.view.physicalSize = _phoneSize;
@@ -116,6 +116,7 @@ void main() {
         mode: 'manual',
         compressorOn: true,
         outgoingPumpOn: true,
+        dehumidifierOn: true,
       ),
       controlParams: const ControlParams(),
     );

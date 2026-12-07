@@ -22,6 +22,18 @@ EspNowTransport espNow;
 unsigned long lastSendMs = 0;
 uint32_t seq = 0;
 
+// Latched when either tank sensor is disconnected/out of range. While set, the
+// fail-safe owns the outputs and remote "on" commands are refused. Without the
+// latch the gateway's auto demand and the per-loop fail-safe fought each
+// other, switching both SSRs ON/OFF every telemetry cycle (compressor
+// short-cycling).
+bool sensorFault = false;
+
+// The gateway tells this peer which mode owns the outputs. In MANUAL the app is
+// the only writer: the local fail-safe and the combined set_pumps command are
+// suspended so the firmware cannot toggle the SSRs behind the dashboard's back.
+bool manualMode = false;
+
 typedef struct {
   uint8_t mac[6];
   uint8_t data[250];
@@ -49,6 +61,7 @@ void sendOutputsState() {
   payload["condenser_fan"] = compressor.isOn() ? "on" : "off"; // same SSR
   payload["pump1"]         = pump1.isOn() ? "on" : "off";
   payload["outgoing_pump"] = pump1.isOn() ? "on" : "off";
+  payload["mode"]          = manualMode ? "manual" : "auto";
   sendMsg(MsgType::State, payload);
 }
 
@@ -107,7 +120,35 @@ void handleCmd(const IncomingMessage& msg) {
   const char* cmd = msg.data["cmd"] | "";
   const bool on = String(msg.data["value"] | "") == "on";
 
+  // Mode is owned by the gateway/app. This peer never flips itself to auto:
+  // it only follows the explicit set_mode command.
+  if (strcmp(cmd, "set_mode") == 0) {
+    const String mode = msg.data["value"] | "";
+    manualMode = (mode == "manual");
+    Serial.printf("[chiller] mode -> %s (local fail-safe %s)\n",
+                  manualMode ? "MANUAL" : "AUTO",
+                  manualMode ? "suspended" : "active");
+    sendOutputsState();
+    return;
+  }
+
+  // Never let a remote command re-energise the plant while the tank sensors
+  // are faulted - that is exactly what produced the ON/OFF chatter. In MANUAL
+  // the app owns the outputs, so the local fail-safe does not block it.
+  if (!manualMode && sensorFault && on) {
+    Serial.printf("[chiller] sensor fail-safe active - ignoring %s on\n", cmd);
+    sendOutputsState();
+    return;
+  }
+
   if (strcmp(cmd, "set_pumps") == 0) {
+    // set_pumps is the AUTO command. Ignore it in MANUAL so a stale auto frame
+    // cannot switch both SSRs under an active manual session.
+    if (manualMode) {
+      Serial.println("[chiller] ignoring set_pumps in MANUAL mode");
+      sendOutputsState();
+      return;
+    }
     setPumps(on);
   } else if (strcmp(cmd, "set_compressor") == 0) {
     setCompressor(on);
@@ -136,7 +177,7 @@ void printTestHelp() {  Serial.println();
   Serial.println("espnow                     - send status frame to gateway (link test)");
   Serial.println("status                     - dump current sensor + output state");
   Serial.println("reboot                     - restart the ESP32");
-  Serial.println("note: gateway 'set_pumps' and the sensor fail-safe can override outputs");
+  Serial.println("note: the gateway owns the mode; in AUTO set_pumps/fail-safe may override outputs");
   Serial.println();
 }
 
@@ -183,8 +224,9 @@ void driveOutput(SsrOutput& out, const char* label, uint8_t pin, String arg) {
 }
 
 void printOutputStates() {
-  Serial.printf("[test] SSR1 compressor+condenser fan GPIO%d = %s | "
+  Serial.printf("[test] mode=%s | SSR1 compressor+condenser fan GPIO%d = %s | "
                 "SSR2 outgoing pump GPIO%d = %s\n",
+                manualMode ? "MANUAL" : "AUTO",
                 PIN_SSR_COMPRESSOR, compressor.isOn() ? "ON" : "OFF",
                 PIN_RELAY_PUMP1,    pump1.isOn()     ? "ON" : "OFF");
 }
@@ -310,9 +352,25 @@ void loop() {
   float waterC    = coldestTankC(outgoingC, ingoingC);
 
   // Fail-safe: a dead tank sensor means we can't prove the water is warm
-  // enough, so both outputs go off until a valid reading returns.
-  if (outgoingC <= -100.0f || ingoingC <= -100.0f) {
-    setPumps(false);
+  // enough, so both outputs go off until a valid reading returns. Latch the
+  // fault so the outputs stay off (and remote "on" commands are refused)
+  // instead of toggling every loop against the gateway's cooling demand.
+  // In MANUAL mode the app owns the outputs, so the local fail-safe only
+  // reports the fault - it never drives the SSRs on its own.
+  const bool tempFault = outgoingC <= -100.0f || ingoingC <= -100.0f;
+  if (tempFault) {
+    if (!sensorFault) {
+      sensorFault = true;
+      Serial.printf("[chiller] SENSOR FAULT outgoing=%.1fC ingoing=%.1fC "
+                    "- %s\n", outgoingC, ingoingC,
+                    manualMode ? "MANUAL mode - not driving outputs"
+                               : "outputs locked OFF");
+    }
+    if (!manualMode) setPumps(false);
+  } else if (sensorFault) {
+    sensorFault = false;
+    Serial.println("[chiller] tank sensors recovered - outputs unlocked");
+    sendStatus();  // let the gateway re-assert the desired mode/outputs
   }
 
   EspNowRxPacket pkt;
@@ -333,6 +391,7 @@ void loop() {
     payload["condenser_fan"]   = compressor.isOn() ? "on" : "off"; // same SSR
     payload["pump1"]           = pump1.isOn() ? "on" : "off";
     payload["outgoing_pump"]   = pump1.isOn() ? "on" : "off";
+    payload["mode"]            = manualMode ? "manual" : "auto";
     sendMsg(MsgType::Telemetry, payload);
   }
 

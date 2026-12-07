@@ -83,18 +83,18 @@ class FakeRadiantFirebase extends RadiantFirebase {
     ControlState? controlState,
     WeatherNow? weatherNow,
     String? weatherKey,
-  })  : _monitor = monitor,
-        _chiller = chiller,
-        _dh = dh,
-        _dhState = dhState,
-        _chillerState = chillerState,
-        _heartbeat = heartbeat,
-        _controlParams = controlParams,
-        _dhConfig = dhConfig,
-        _controlState = controlState,
-        _weatherNow = weatherNow,
-        _weatherKey = weatherKey,
-        super();
+  }) : _monitor = monitor,
+       _chiller = chiller,
+       _dh = dh,
+       _dhState = dhState,
+       _chillerState = chillerState,
+       _heartbeat = heartbeat,
+       _controlParams = controlParams,
+       _dhConfig = dhConfig,
+       _controlState = controlState,
+       _weatherNow = weatherNow,
+       _weatherKey = weatherKey,
+       super();
 
   static Stream<T> _value<T>(T? value) =>
       value == null ? Stream<T>.empty() : Stream<T>.value(value);
@@ -116,8 +116,10 @@ class FakeRadiantFirebase extends RadiantFirebase {
   bool? lastPumpsWrite;
   bool? lastCompressorWrite;
   bool? lastOutgoingPumpWrite;
+  bool? lastDehumidifierWrite;
   bool? lastManualCompressorWrite;
   bool? lastManualOutgoingPumpWrite;
+  bool? lastManualDehumidifierWrite;
   String? lastModeWrite;
 
   /// Every liveness verdict the watchdog published.
@@ -168,12 +170,17 @@ class FakeRadiantFirebase extends RadiantFirebase {
   Future<void> setOutgoingPump(bool on) async => lastOutgoingPumpWrite = on;
 
   @override
+  Future<void> setDehumidifier(bool on) async => lastDehumidifierWrite = on;
+
+  @override
   Future<void> enterManualMode({
     required bool compressorOn,
     required bool outgoingPumpOn,
+    required bool dehumidifierOn,
   }) async {
     lastManualCompressorWrite = compressorOn;
     lastManualOutgoingPumpWrite = outgoingPumpOn;
+    lastManualDehumidifierWrite = dehumidifierOn;
     lastModeWrite = 'manual';
   }
 

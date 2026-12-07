@@ -79,17 +79,24 @@ class RadiantFirebase {
     await _controlRef.update({'outgoing_pump': on ? 'on' : 'off'});
   }
 
-  /// Enter manual mode without changing the plant: seed both manual outputs
-  /// with what the chiller is doing right now, then flip the mode in the same
-  /// write. This prevents stale manual commands from starting the compressor.
+  /// Manual mode: dehumidifier SSR (DehumidifierController).
+  Future<void> setDehumidifier(bool on) async {
+    await _controlRef.update({'dehumidifier': on ? 'on' : 'off'});
+  }
+
+  /// Enter manual mode without changing the plant: seed all three manual
+  /// outputs with what the plant is doing right now, then flip the mode in the
+  /// same write. This prevents stale manual commands from starting a load.
   Future<void> enterManualMode({
     required bool compressorOn,
     required bool outgoingPumpOn,
+    required bool dehumidifierOn,
   }) async {
     await _controlRef.update({
       'mode': 'manual',
       'compressor': compressorOn ? 'on' : 'off',
       'outgoing_pump': outgoingPumpOn ? 'on' : 'off',
+      'dehumidifier': dehumidifierOn ? 'on' : 'off',
     });
   }
 
@@ -274,6 +281,7 @@ class ControlState {
     this.mode,
     this.compressorOn,
     this.outgoingPumpOn,
+    this.dehumidifierOn,
   });
 
   final bool pumpsOn;
@@ -284,12 +292,14 @@ class ControlState {
   /// Manual-mode commands; null until the app has written them.
   final bool? compressorOn;
   final bool? outgoingPumpOn;
+  final bool? dehumidifierOn;
 
   factory ControlState.fromMap(Map<dynamic, dynamic>? m) => ControlState(
     pumpsOn: m?['pumps'] == 'on' || m?['pumps'] == true,
     mode: m?['mode'] as String?,
     compressorOn: _flagOrNull(m, 'compressor'),
     outgoingPumpOn: _flagOrNull(m, 'outgoing_pump'),
+    dehumidifierOn: _flagOrNull(m, 'dehumidifier'),
   );
 }
 

@@ -53,7 +53,7 @@ installation. Three ESP32 boards form a wireless mesh:
   the gateway, and reports the tank water temperature (outgoing + ingoing
   DS18B20).
 - **DehumidifierController** holds indoor humidity at **55% RH** with its
-  DHT22.
+  DHT22, or drives its SSR directly when the app puts it in manual mode.
 
 No MQTT broker, no cloud middleware — the boards use **ESP-NOW** directly,
 and the gateway is the only device with Wi-Fi.
@@ -69,7 +69,7 @@ the link comes back.
 |----------|----------|
 | **No Wi-Fi / no router** | ESP-NOW mesh stays alive (radio pinned to fixed channel). Gateway runs sensor-only control using indoor DHT22 dew point + ceiling pipe temps. No Firebase or WeatherAPI traffic attempted. |
 | **Wi-Fi connected, no internet** | Same as above — gateway detects no internet, drops weather feed, switches to indoor dew point for condensation floor. ESP-NOW and local control continue uninterrupted. |
-| **Firebase offline** | Cloud writes suspended with exponential backoff (60 s → 5 min). Local NVS caches last config so offline reboot keeps tuned values. ESP-NOW commands still reach chiller/dehumidifier. |
+| **Firebase offline** | Cloud writes suspended with exponential backoff (60 s → 5 min). Local NVS caches last config, mode and manual output states so an offline reboot keeps tuned values and the current manual session. ESP-NOW commands still reach chiller/dehumidifier. |
 | **Reconnect** | Automatic: weather fetched immediately, Firebase streams resume, control returns to weather+sensors mode seamlessly. |
 
 The system has **no dependency on cloud connectivity** for core cooling/dehumidification functions. The app, Firebase, and WeatherAPI are observation + configuration channels only.
@@ -87,8 +87,11 @@ The system has **no dependency on cloud connectivity** for core cooling/dehumidi
   the floor uses the indoor dew point, pump commands are held/retried, and
   Firebase + WeatherAPI work is suspended until the link returns
 - **Manual output control** - the app can switch SSR1 (compressor +
-  condenser fan + chiller pump) and SSR2 (outgoing pump) independently in
-  manual mode; auto mode still switches both together
+  condenser fan + chiller pump), SSR2 (outgoing pump) and the dehumidifier
+  SSR independently in manual mode; auto mode still switches both chiller
+  outputs together. Manual is authoritative: the mode and output states are
+  persisted, peers never revert to auto on their own, and a reboot keeps the
+  app's session instead of silently restarting the automatic loops
 - **Dehumidifier** — holds indoor RH at 55% with hysteresis
 - **WiFiManager provisioning** — captive portal only when no credentials are
   saved (or the reset button is held 3 s); offline reconnects run in the
