@@ -7,7 +7,7 @@
 | File | Topic |
 | ---- | ----- |
 | [`esp32-esp-now.md`](esp32-esp-now.md) | ESP-NOW peer-to-peer protocol (board mesh) |
-| [`firebase-realtime-database.md`](firebase-realtime-database.md) | Firebase RTDB + Mobizt FirebaseClient library |
+| [`firebase-realtime-database.md`](firebase-realtime-database.md) | Firebase RTDB + Mobizt Firebase_ESP_Client library (classic) |
 | [`wifimanager.md`](wifimanager.md) | WiFiManager captive-portal provisioning |
 | [`ds18b20-temperature-sensor.md`](ds18b20-temperature-sensor.md) | DS18B20 + 1-Wire + DallasTemperature |
 | [`dht22-humidity-sensor.md`](dht22-humidity-sensor.md) | DHT22 temperature/humidity sensor |

@@ -27,7 +27,7 @@ only (wiring + control logic).
 ├── WifiProvisioner.{h,cpp}     # wifi:     WiFiManager branded captive portal + auto-reconnect (wraps WiFiManager) [gateway only]
 ├── EspNowTransport.{h,cpp}     # comms:    ESP-NOW    (wraps WiFi + esp_now)
 ├── JsonProtocol.{h,cpp}        # protocol: JSON envelope (wraps ArduinoJson)
-├── FirebaseSync.{h,cpp}        # cloud:    Firebase RTDB set/update + realtime stream (wraps FirebaseClient) [gateway only]
+├── FirebaseSync.{h,cpp}        # cloud:    Firebase RTDB set/update + realtime stream (wraps Firebase_ESP_Client (classic global Firebase API)) [gateway only]
 ├── WeatherApi.{h,cpp}          # cloud:    WeatherAPI.com current weather (key from the app) [gateway only]
 ├── SettingsStore.{h,cpp}       # storage:  NVS-backed last-known config (wraps Preferences) [gateway only]
 └── ClimateControl.{h,cpp}      # control:  dew point + pump decision [gateway only]
@@ -72,11 +72,11 @@ if the duplication becomes a burden.
 | `OneWire`           | monitor, chiller|                                                    |
 | `DHT sensor library`| dehumidifier    | DHT22                                             |
 | `ArduinoJson`       | all             | v7 (`JsonDocument`)                               |
-| `FirebaseClient`    | monitor         | Mobizt; **v2.2.x+** (modern API: SSL client + SSE stream; the old `Firebase-ESP-Client` is deprecated) |
+| `Firebase_ESP_Client` | monitor      | Mobizt, classic global `Firebase` API v4.x (the newer `Firebase_Arduino_Client` v2 is *not* used) |
 | `WiFiManager`       | monitor         | tzapu - captive-portal WiFi provisioning            |
 
 **ESP32 core 3.x** (by Espressif) is required — `EspNowTransport` and
-`FirebaseSync` use the core-3.x / FirebaseClient-2.2.x APIs.
+`FirebaseSync` use the core-3.x / Firebase_ESP_Client (classic) APIs.
 
 ESP-NOW (`esp_now.h`), WiFi, and `HTTPClient` (used by `WeatherApi`) are
 built into the Arduino ESP32 core. The gateway fetches outdoor weather
@@ -98,7 +98,7 @@ gateway. While offline it retries the saved network once a minute (pinned to
 `ESP_NOW_CHANNEL` for the first three attempts, then a normal scan) and keeps
 the ESP-NOW radio on the peers' channel.
 
-Firebase is **two-way** on the gateway (Mobizt `FirebaseClient`, async):
+Firebase is **two-way** on the gateway (Mobizt `Firebase_ESP_Client` (classic global `Firebase` API), async):
 `setJson()`/`updateJson()` write telemetry/state to `radiant/telemetry/*`,
 and `stream()` listens to `radiant/config` in real time. Enable
 **Email/Password** auth in the Firebase console (create a dedicated gateway
@@ -234,25 +234,11 @@ list; the console never mutates Firebase. It changes local state (the
 monitor's `mode`/manual commands are persisted to NVS) and sends the
 peer-facing commands listed above.
 
-## Unit tests
-
-Host-machine tests for the pure-math modules live in
-[`src/esp/tests/`](tests/README.md) (stub `Arduino.h`, no Arduino toolchain
-needed). Currently covered: `ClimateControl` — Magnus dew point + the pump
-decision logic (weather/sensor demands, condensation protection,
-hysteresis, reference dew point selection, and the offline sensor-only /
-fail-safe branches).
-
-```bash
-cd src/esp/tests
-./run_tests.sh     # requires g++ (Git Bash / WSL on Windows works)
-```
-
 ## Building (headless, arduino-cli)
 
-A local toolchain is set up under `.arduino/` (git-ignored) — its
-`arduino-cli.yaml` keeps the core, libraries and downloads inside the repo, so
-no global install is needed:
+A local arduino-cli toolchain lives under `.arduino/` (git-ignored) — its
+`bin/`, `data/`, `downloads/` and `user/libraries/` keep the ESP32 core,
+libraries and downloads self-contained, so no global install is needed:
 
 ```bash
 ./.arduino/bin/arduino-cli.exe compile --fqbn \

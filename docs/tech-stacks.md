@@ -16,7 +16,7 @@
 | Framework  | Arduino (`esp32` core)                            | Decided: Arduino IDE + Arduino framework           |
 | Mesh       | **ESP-NOW** (built into the ESP32 core)           | Board-to-board comms, no router/broker required    |
 | WiFi       | **WiFiManager** (tzapu) — gateway only            | Branded captive portal (static AP IP) only when unprovisioned; saved-network retries run in the background and never reboot the board |
-| Cloud      | **FirebaseClient** (Mobizt) — gateway only        | Async Firebase Realtime Database REST client; the older Firebase-ESP-Client is deprecated. Cloud is optional — control runs offline |
+| Cloud      | **Firebase_ESP_Client** (Mobizt, global `Firebase` API) — gateway only | Classic client v4; `Firebase.RTDB` + `beginMultiPathStream` multi-path streams; cloud is optional — control runs offline |
 | Storage    | **Preferences** (NVS, ESP32 core) — gateway only  | Caches the last control/DH settings so an offline power cycle keeps them |
 | Encoding   | ArduinoJson                                       | Compact JSON payloads (≤ 250 B) over ESP-NOW    |
 | Sensors     | OneWire / DallasTemperature, DHT                  | Install via Arduino Library Manager              |
@@ -26,10 +26,25 @@
 
 | Layer      | Choice                       | Notes                                         |
 | ---------- | ---------------------------- | --------------------------------------------- |
-| UI         | Flutter                      | Targeting **Android** (decided)               |
+| UI         | Flutter                      | Targeting **Android** (decided); Material 3, cyan seed theme |
 | Language   | Dart                         |                                               |
-| State mgmt | Plain `setState` + `StreamBuilder` | No state-management package (kept simple for a 3-screen app) |
-| Firebase   | `firebase_core`, `firebase_auth`, `firebase_database`, `shared_preferences` | Email/password login, Realtime Database streams, local link/key storage |
+| State mgmt | Plain `setState` + `StreamBuilder` | No state-management package (kept simple; one cached broadcast stream per Firebase path so N widgets share a connection) |
+| Firebase   | `firebase_core`, `firebase_auth`, `firebase_database` | Email/password login, Realtime Database streams |
+| Local data | `shared_preferences` (link id, WeatherAPI key, notification prefs, onboarding flag) + `path_provider` (7-day telemetry & alert logs on disk) | Trends charts and alert history are app-local |
+| Charts     | `fl_chart`                   | Trends screen (pipe / tank / room / outdoor, 1h–7d) |
+
+### App flow & screens
+
+| Screen | Purpose |
+| ------ | ------- |
+| Onboarding | First-launch pager (sensors, weather-aware cooling, linking); completed flag in `shared_preferences` |
+| Login / Sign up | Firebase email/password auth (`login_screen.dart`, `register_screen.dart`) |
+| Link device | Asks for the gateway `SYSTEM_ID`, validates against the `radiant/devices` registry, stores locally; auto-discovers live systems |
+| Dashboard | Live telemetry (monitor / chiller / DH), outdoor weather, dew point + condensation floor, per-device PUMP / CHILLER / DEHUMIDIFIER manual toggles, gateway heartbeat |
+| Trends | `fl_chart` line charts over a local 7-day rolling log (`TelemetryLogger`), 1h/6h/24h/7d windows |
+| Alerts | Local alert log (`AlertService`) — gateway offline, sensor failure, condensation risk, weather stale; severity filter + unread badge |
+| Settings | Edit control params + dehumidifier target, manage WeatherAPI key, link/change system, notifications, About, sign out |
+| About | Linked-system status, hardware inventory, tech badges, version |
 
 ## Communication & Cloud
 
@@ -53,11 +68,12 @@
 | Tool         | Purpose                              |
 | ------------ | ------------------------------------ |
 | Git / GitHub | Version control & hosting            |
-| Arduino IDE  | Firmware build, upload, serial monitor|
+| Arduino IDE  | Firmware build, upload, serial monitor |
+| arduino-cli  | Headless build under `.arduino/` (git-ignored local toolchain) |
 | Flutter SDK  | Android app build & test             |
 | Firebase CLI | Project config, emulator (optional)  |
 | CI (future)  | Optional GitHub Actions for firmware + app builds |
-| Installer    | `installer/RadiantCooling-release.apk`          | Release APK ready for Android installation |
+| Installer    | `installer/radiant-cooling.apk`     | Release APK ready for Android installation |
 
 ## Alternatives considered
 
@@ -75,5 +91,5 @@
 ## References
 
 Per-topic reference material lives in [`references/`](../references/) —
-ESP-NOW, FirebaseClient, WiFiManager, sensors, SSR, WeatherAPI, ESP32
+ESP-NOW, Firebase_ESP_Client, WiFiManager, sensors, SSR, WeatherAPI, ESP32
 pinout, dew point, and toolchain guides.

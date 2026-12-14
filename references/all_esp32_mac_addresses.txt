@@ -1,3 +1,9 @@
-1. DehumidifierController MAC: 68:09:47:9B:1A:AC
-2. RadiantCoolingMonitor MAC: 1C:69:20:A3:04:78
-3. WaterChillerController MAC:
+Live MAC addresses actually configured in the firmware `Config.h` files
+(scanned with `esptool read_mac` / the gateway `wifi` console cmd):
+
+1. RadiantCoolingMonitor (gateway)   MAC: 70:4B:CA:17:3E:A8   (COM8)
+2. WaterChillerController  (chiller) MAC: 68:09:47:9B:1A:AC   (COM3)
+3. DehumidifierController  (dehumid) MAC: 70:4B:CA:17:39:F8
+
+- Gateway `PEER_CHILLER` = 68:09:47:9B:1A:AC, `PEER_DEHUM` = 70:4B:CA:17:39:F8
+- Chiller / dehumidifier `GATEWAY_MAC` = 70:4B:CA:17:3E:A8

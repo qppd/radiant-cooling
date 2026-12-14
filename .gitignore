@@ -105,6 +105,8 @@ docs/screenshots/
 
 # Local arduino-cli toolchain (see docs)
 .arduino/
+# Freebuff Desktop local project marker (see .freebuff/.gitignore)
+.freebuff/
 # ===== App credentials =====
 src/app/RadiantCooling/android/app/google-services.json
 # ===== ESP32 Firebase config =====

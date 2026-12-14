@@ -132,7 +132,7 @@ supply/return):
 ```
 
 `weather` (written by the gateway right after each WeatherAPI fetch, so the
-app does not have to wait for the 5 s monitor cycle):
+app does not have to wait for the 30 s monitor cycle):
 
 ```json
 { "location": "Manila", "temp_c": 31.2, "feels_like_c": 36.0,
@@ -311,7 +311,7 @@ flip themselves to auto on their own.
 1. Peers read sensors, send `telemetry`/`state` to gateway over ESP-NOW.
 2. Gateway (receive callback) pushes packets into a FreeRTOS queue.
 3. Gateway `loop()` drains the queue, computes control values, and writes
-   `telemetry/<device>/latest` to Firebase using the **FirebaseClient**
+   `telemetry/<device>/latest` to Firebase using the **Firebase_ESP_Client** (classic global `Firebase` API)
    library (async, non-blocking).
 
 ### Chiller control (computed on the gateway)
@@ -358,7 +358,7 @@ flip themselves to auto on their own.
    locally before the dashboard is shown. From then on the app reads only
    that system's telemetry/state/heartbeat.
 1. App writes `config/<node>` in Firebase.
-2. The gateway **streams** `radiant/config` in real time (FirebaseClient
+2. The gateway **streams** `radiant/config` in real time (Firebase_ESP_Client
    `stream()` ) — changes arrive immediately, no polling.
 3. On change, the gateway applies `config/control` locally or forwards a
    `cmd`/`config` ESP-NOW message to the right peer.
@@ -416,7 +416,7 @@ Sensible defaults for this system:
 paste the file contents into Firebase console → Realtime Database → Rules
 (or deploy via `firebase deploy --only database`).
 
-- The **gateway** authenticates via FirebaseClient — **email/password with a
+- The **gateway** authenticates via Firebase_ESP_Client (classic global `Firebase` API) — **email/password with a
   dedicated account** (e.g. `gateway@radiant-cooling.local`). The rules above
   identify the gateway by `auth.token.email` (replace the placeholder email
   with the account you create), so **anonymous sign-in cannot be used for the

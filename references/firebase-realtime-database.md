@@ -1,7 +1,7 @@
-# Firebase Realtime Database + FirebaseClient (Mobizt)
+# Firebase Realtime Database + Firebase_ESP_Client (Mobizt, classic)
 
-> The cloud store shared by the gateway and the Flutter app, and the async
-> C++ client library used on the ESP32.
+> The cloud store shared by the gateway and the Flutter app, and the classic
+> C++ client library used on the ESP32 gateway.
 
 ## Firebase Realtime Database
 
@@ -14,52 +14,56 @@
   `docs/firebase-security-rules.json` (gateway = email/password account,
   identified by `auth.token.email`; app = any authenticated user).
 
-## FirebaseClient library (Mobizt)
+## Firebase_ESP_Client library (Mobizt, classic v4.x)
 
-- The **current** ESP32 client (the older `Firebase-ESP-Client` is
-  **deprecated / end-of-life**). Install via Arduino Library Manager as
-  **"FirebaseClient"**.
-- **Async, non-blocking:** requests are queued and processed in the
-  background; call the library loops every main-loop cycle.
-- Auth in this project: **anonymous** (default) or **email/password** —
-  whichever provider is enabled in the Firebase console.
+- The gateway uses the **classic** `Firebase_ESP_Client` library (Mobizt v4,
+  global `Firebase` object + `Firebase.RTDB` API), *not* the newer
+  `Firebase_Arduino_Client` v2 (`AsyncClient`/`RealtimeDatabase` API). It is
+  installed in the local toolchain under `.arduino/user/libraries/`.
+- **Synchronous, blocking** calls (the classic API has no async queue) —
+  every `Firebase.RTDB.*` call and TLS handshake runs on the gateway's
+  dedicated 20 KB `cloudTask`, never on the 8 KB `loopTask`.
+- Auth in this project: **email/password** with a dedicated gateway account
+  (so the security-rules writer role matches `auth.token.email`).
 
-### Core pattern
+### Core pattern (as used by `FirebaseSync`)
 
 ```cpp
-DefaultNetwork   network;
-FirebaseApp      app;
-AsyncClientClass aClient(network);
-RealtimeDatabase rtdb;
+#include <Firebase_ESP_Client.h>      // classic global API
 
-UserAuth auth(API_KEY);                          // anonymous
-// UserAuth auth(API_KEY, "user@mail.com", "pass"); // email/password
+// config from firebase_credentials.h
+config.api_key          = API_KEY;
+config.database_url    = DATABASE_URL;
+auth.user.email        = USER_EMAIL;
+auth.user.password     = USER_PASSWORD;
 
-initializeApp(aClient, app, getAuth(auth), aClient.loop);
-app.getApp<RealtimeDatabase>(rtdb);
-rtdb.url(DATABASE_URL);
+Firebase.reconnectNetwork(true);
+Firebase.begin(&config, &auth);
+while (!Firebase.ready()) { /* retry with backoff on the cloud task */ }
 
-rtdb.set<String>(aClient, "/path", "{...}");     // write JSON
-rtdb.update<String>(aClient, "/path", "{...}");  // partial update
-rtdb.stream(aClient, "/path", eventCb, timeoutCb); // realtime listener
+// realtime multi-path streams (config + control, re-armed on reconnect)
+Firebase.RTDB.beginMultiPathStream(&configStream, "/radiant/config");
+Firebase.RTDB.setMultiPathStreamCallback(&configStream, onConfig, onTimeout);
 
-void loop() {
-  network.loop();
-  app.loop();
-  aClient.loop();
-  // queue writes only when app.ready() && !aClient.isBusy()
-}
+// one-shot writes (latest-per-path batching happens on the caller)
+Firebase.RTDB.setJSON(&fbdo, path, &json);     // PUT (replace)
+Firebase.RTDB.updateNode(&fbdo, path, &json);  // PATCH (merge)
+Firebase.RTDB.deleteNode(&fbdo, path);
+Firebase.RTDB.getString(&fbdo, path);         // REST re-read (weather key)
 ```
 
-Stream event callback: `aResult.isStream() && aResult.isData()`, payload via
-`aResult.to<String>()`, changed node via `aResult.dataPath()`.
+Multi-path stream callback: inspect `stream.dataPath` and `stream.value`,
+use `stream.get("/sub/path")` to read the changed leaf, and re-`begin` the
+stream a few seconds after a timeout so a dropped stream re-arms instead of
+staying dead.
 
 ## How it is used here
 
 - `FirebaseSync` module (gateway only): `setJson()` / `updateJson()` write
-  `radiant/telemetry/*` and `radiant/state/*`; `stream()` listens to
-  `radiant/config` in real time. The stream auto-starts in `loop()` once the
-  async sign-in completes and re-arms on reconnect.
+  `radiant/telemetry/*` and `radiant/state/*`; `beginMultiPathStream()`
+  listens to `radiant/config` (control params + DH setpoints + weather key)
+  and `radiant/devices/<SYSTEM_ID>/control` (manual mode + output commands) in
+  real time. Both streams auto-restart on reconnect.
 - The gateway must sign in with **email/password** (not anonymous) for the
   `firebase-security-rules.json` writer role to match (`auth.token.email`).
 - `docs/api.md` defines the full data schema.
@@ -67,6 +71,8 @@ Stream event callback: `aResult.isStream() && aResult.isData()`, payload via
 ## Links
 
 - Firebase RTDB docs: <https://firebase.google.com/docs/database>
-- Mobizt FirebaseClient: <https://github.com/mobizt/FirebaseClient>
-- Firebase-ESP-Client (deprecated): <https://github.com/mobizt/Firebase-ESP-Client>
+- Mobizt Firebase_ESP_Client (classic, used here):
+  <https://github.com/mobizt/Arduino-Firebase-Client>
+- Mobizt FirebaseClient v2 (modern `AsyncClient` API, *not* used here):
+  <https://github.com/mobizt/FirebaseClient>
 - RNT — ESP32 + Firebase RTDB: <https://randomnerdtutorials.com/esp32-firebase-realtime-database/>

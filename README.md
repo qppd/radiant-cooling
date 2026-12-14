@@ -96,7 +96,8 @@ The system has **no dependency on cloud connectivity** for core cooling/dehumidi
 - **WiFiManager provisioning** — captive portal only when no credentials are
   saved (or the reset button is held 3 s); offline reconnects run in the
   background and never restart the board
-- **Flutter Android app** — login/signup, live dashboard and settings
+- **Flutter Android app** — onboarding, login/signup, device linking, live
+  dashboard, trends charts, alerts, and settings
 - **Modular firmware** — every component and library encapsulated in its own
   class (sensor, SSR, ESP-NOW, JSON, Firebase, Weather, Climate)
 
@@ -175,6 +176,8 @@ radiant-cooling/
 │   ├── diagrams/              # architecture, block & flow diagrams
 │   └── schematic/             # pin map & electrical references
 ├── references/                # reference material (datasheets, notes)
+├── models/                    # 3D enclosures (STL/GCODE sources + PNG renders)
+├── installer/                 # release Android APK (radiant-cooling.apk)
 └── src/
     ├── app/
     │   └── RadiantCooling/    # Flutter companion app (Android)
@@ -192,7 +195,8 @@ radiant-cooling/
 - [Arduino IDE 2.x](https://www.arduino.cc/en/software) with the
   **esp32 by Espressif** board package
 - Arduino libraries: `DallasTemperature`, `OneWire`, `DHT sensor library`,
-  `ArduinoJson`, `FirebaseClient` (Mobizt), `WiFiManager` (tzapu)
+  `ArduinoJson`, `Firebase_ESP_Client` (Mobizt, classic global `Firebase` API),
+  `WiFiManager` (tzapu)
 - [Flutter SDK](https://flutter.dev) (for the app)
 - A [Firebase](https://firebase.google.com) project with Realtime Database
 - A free [WeatherAPI.com](https://www.weatherapi.com) API key (managed from
@@ -242,6 +246,8 @@ Setup before first run:
 
 The app provides:
 
+- **Onboarding** — a first-launch pager (sensors, weather-aware cooling,
+  linking); the completed flag is kept in `shared_preferences`
 - **Login / Sign up** (email/password via Firebase Auth)
 - **Device linking on first login** — new accounts (and any signed-in user
   with no linked system) are routed to a dedicated linking page where the
@@ -253,9 +259,14 @@ The app provides:
   state, a live dew-point computation (Magnus formula from the streamed
   outdoor/indoor temp + humidity), and the gateway's condensation-safety
   values
+- **Trends** — `fl_chart` line charts over a locally stored 7-day rolling
+  log (pipe / tank / room / outdoor series, 1h/6h/24h/7d windows)
+- **Alerts** — a local alert history (gateway offline, sensor failure,
+  condensation risk, weather stale) with a severity filter and an unread badge
 - **Settings** — edit control parameters (comfort setpoint, dew-point
   margin, weather-cool threshold) and the dehumidifier target, link/change
-  the system, manage the WeatherAPI key, and sign out
+  the system, manage the WeatherAPI key, notification preferences, About,
+  and sign out
 
 ## Firebase Setup
 
@@ -303,10 +314,9 @@ The app provides:
 
 - [x] ESP-NOW handlers + telemetry (receive queue, cmd/config processing, heartbeat) on all three boards
 - [x] Wire the `onConfigStream` handler (control params + peer forwarding)
-- [x] Flutter app: Firebase SDK, dashboard, control screens
-- [x] First-login device linking page
+- [x] Flutter app: onboarding, login/signup, device linking, dashboard, manual controls
+- [x] Trends screen (local 7-day log + `fl_chart`), Alerts screen (local alert history), notification prefs
 - [x] Firebase security rules file in `docs/` (`firebase-security-rules.json`)
-- [x] Unit tests for `ClimateControl` (dew point + pump decision, `src/esp/tests/`)
 - [x] `LICENSE` file
 
 ## License
