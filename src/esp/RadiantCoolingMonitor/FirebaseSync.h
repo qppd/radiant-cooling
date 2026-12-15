@@ -44,14 +44,19 @@ private:
     FirebaseAuth auth;
     FirebaseConfig config;
 
-    // Stream active states
-    bool configStreamActive;
-    bool controlStreamActive;
+    // setMultiPathStreamCallback() may only be called ONCE per FirebaseData.
+    // On ESP32 it starts a dedicated FreeRTOS task and its handle is stored in a
+    // single global slot, so calling it again (which the old re-subscribe path
+    // did every few seconds) leaks another 8 KB task until the heap is gone.
+    bool configCallbackRegistered;
+    bool controlCallbackRegistered;
 
-    // Last re-subscribe attempt per stream (a dropped stream used to stay
-    // dead forever, which silently stopped config changes).
-    unsigned long lastConfigRetryMs;
-    unsigned long lastControlRetryMs;
+    // Stream health watchdog. The library reconnects a dropped RTDB stream on
+    // its own, so these only force a fresh beginMultiPathStream() once a stream
+    // has stayed down across several checks.
+    unsigned long lastStreamCheckMs;
+    uint8_t configFailChecks;
+    uint8_t controlFailChecks;
 
     // User-provided handlers
     StreamHandler configHandler;

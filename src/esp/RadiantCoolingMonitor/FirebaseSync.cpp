@@ -5,16 +5,19 @@
 // Global instance pointer for callback access
 FirebaseSync* globalFirebaseSync = nullptr;
 
-// Minimum spacing between re-subscribe attempts for a dead stream.
-static const unsigned long kStreamRetryMs = 5000;
+// Minimum spacing between forced re-opens of a stream that stayed down.
+static const unsigned long kStreamCheckMs = 10000;
+// Consecutive failed checks before forcing a new beginMultiPathStream().
+static const uint8_t kStreamFailThreshold = 2;
 
 FirebaseSync::FirebaseSync() {
-    configStreamActive = false;
-    controlStreamActive = false;
+    configCallbackRegistered = false;
+    controlCallbackRegistered = false;
     configHandler = nullptr;
     controlHandler = nullptr;
-    lastConfigRetryMs = 0;
-    lastControlRetryMs = 0;
+    lastStreamCheckMs = 0;
+    configFailChecks = 0;
+    controlFailChecks = 0;
     globalFirebaseSync = this;
 }
 
@@ -67,8 +70,11 @@ void FirebaseSync::begin() {
     config.timeout.socketConnection = 10 * 1000;
     config.timeout.sslHandshake = 30 * 1000;
     config.timeout.rtdbKeepAlive = 45 * 1000;
-    config.timeout.rtdbStreamReconnect = 1 * 1000;
-    config.timeout.rtdbStreamError = 3 * 1000;
+    // Resume a dropped stream every 5 s, and report a persistent stream error
+    // every 5 s. (1 s/3 s made the gateway re-open both TLS stream sockets
+    // almost continuously whenever the link was marginal.)
+    config.timeout.rtdbStreamReconnect = 5 * 1000;
+    config.timeout.rtdbStreamError = 5 * 1000;
 
     // One attempt per call. The gateway's cloud task owns the retry/backoff
     // policy, so a long internal retry loop here would keep the TLS stack busy
@@ -107,36 +113,48 @@ void FirebaseSync::initializeStreams() {
     Serial.println("Initializing Firebase streams...");
     initializeConfigStream();
     initializeControlStream();
+    // Take single ownership of the stream poll loop (see handleStreams()).
+    Firebase.RTDB.runStream();
     Serial.println("Firebase streams initialization completed!");
 }
 
 void FirebaseSync::initializeConfigStream() {
     String path = RadiantFirebaseConfig::getConfigPath();
-    Serial.println("Starting config stream for path: " + path);
 
     if (!Firebase.RTDB.beginMultiPathStream(&configStream, path)) {
-        Serial.printf("Config stream init failed: %s\n", configStream.errorReason().c_str());
-        configStreamActive = false;
+        Serial.printf("[fb] config stream open failed (HTTP %d, %s)\n",
+                      configStream.httpCode(),
+                      configStream.errorReason().length() > 0
+                          ? configStream.errorReason().c_str() : "no reason reported");
     } else {
+        Serial.println("[fb] config stream open on " + path);
+    }
+
+    // Register the callback exactly once for the whole run. Re-registering
+    // spawns another stream task and leaks it (single global task handle).
+    if (!configCallbackRegistered) {
         Firebase.RTDB.setMultiPathStreamCallback(&configStream,
             configStreamCallback, configStreamTimeoutCallback);
-        configStreamActive = true;
-        Serial.println("Firebase config stream initialized successfully!");
+        configCallbackRegistered = true;
     }
 }
 
 void FirebaseSync::initializeControlStream() {
     String path = RadiantFirebaseConfig::getControlPath();
-    Serial.println("Starting control stream for path: " + path);
 
     if (!Firebase.RTDB.beginMultiPathStream(&controlStream, path)) {
-        Serial.printf("Control stream init failed: %s\n", controlStream.errorReason().c_str());
-        controlStreamActive = false;
+        Serial.printf("[fb] control stream open failed (HTTP %d, %s)\n",
+                      controlStream.httpCode(),
+                      controlStream.errorReason().length() > 0
+                          ? controlStream.errorReason().c_str() : "no reason reported");
     } else {
+        Serial.println("[fb] control stream open on " + path);
+    }
+
+    if (!controlCallbackRegistered) {
         Firebase.RTDB.setMultiPathStreamCallback(&controlStream,
             controlStreamCallback, controlStreamTimeoutCallback);
-        controlStreamActive = true;
-        Serial.println("Firebase control stream initialized successfully!");
+        controlCallbackRegistered = true;
     }
 }
 
@@ -146,38 +164,50 @@ void FirebaseSync::handleStreams() {
     // what kept the gateway spamming TLS attempts with no internet.
     if (!isReady()) return;
 
-    // Re-subscribe dead streams. The timeout callback only clears the active
-    // flag, so without this a single network blip stopped config updates -
-    // including the WeatherAPI key delivery - until the next reboot.
+    // Streams are polled by exactly ONE task: this one.
+    //
+    // setMultiPathStreamCallback() starts a FreeRTOS stream task on ESP32, one
+    // per call, and every one of them loops over ALL registered streams. The
+    // sketch used to call readStream()/beginMultiPathStream() from this task at
+    // the same time, so up to three tasks drove the same two TLS stream
+    // sessions. beginMultiPathStream() calls closeSession(), so it could tear
+    // the socket down under a reader: "Control stream init failed:" with an
+    // empty reason, then an endless re-subscribe loop.
+    //
+    // runStream() stops the library's stream task(s) and services every
+    // registered stream once, from the caller. It is the library's supported
+    // manual mode and makes this task the only owner of the stream sessions.
     const unsigned long now = millis();
-    if (!configStreamActive && now - lastConfigRetryMs >= kStreamRetryMs) {
-        lastConfigRetryMs = now;
-        Serial.println("Config stream down - resubscribing...");
-        initializeConfigStream();
-    }
-    if (!controlStreamActive && now - lastControlRetryMs >= kStreamRetryMs) {
-        lastControlRetryMs = now;
-        Serial.println("Control stream down - resubscribing...");
-        initializeControlStream();
-    }
+    if (now - lastStreamCheckMs >= kStreamCheckMs) {
+        lastStreamCheckMs = now;
 
-    // Handle config stream
-    if (configStreamActive && !Firebase.RTDB.readStream(&configStream)) {
-        Serial.printf("Config stream error: %s\n", configStream.errorReason().c_str());
-        if (configStream.httpCode() != FIREBASE_ERROR_HTTP_CODE_OK) {
-            Serial.println("Attempting to reinitialize config stream...");
+        // isStream() is the library's own "stream mode" flag, httpConnected()
+        // is the live socket. A stream the library is already re-opening shows
+        // up as down briefly, hence the two-strikes rule.
+        if (configStream.isStream() && configStream.httpConnected()) {
+            configFailChecks = 0;
+        } else if (++configFailChecks >= kStreamFailThreshold) {
+            configFailChecks = 0;
+            Serial.printf("[fb] config stream down (HTTP %d, %s) - reopening\n",
+                          configStream.httpCode(),
+                          configStream.errorReason().length() > 0
+                              ? configStream.errorReason().c_str() : "socket closed");
             initializeConfigStream();
         }
-    }
 
-    // Handle control stream
-    if (controlStreamActive && !Firebase.RTDB.readStream(&controlStream)) {
-        Serial.printf("Control stream error: %s\n", controlStream.errorReason().c_str());
-        if (controlStream.httpCode() != FIREBASE_ERROR_HTTP_CODE_OK) {
-            Serial.println("Attempting to reinitialize control stream...");
+        if (controlStream.isStream() && controlStream.httpConnected()) {
+            controlFailChecks = 0;
+        } else if (++controlFailChecks >= kStreamFailThreshold) {
+            controlFailChecks = 0;
+            Serial.printf("[fb] control stream down (HTTP %d, %s) - reopening\n",
+                          controlStream.httpCode(),
+                          controlStream.errorReason().length() > 0
+                              ? controlStream.errorReason().c_str() : "socket closed");
             initializeControlStream();
         }
     }
+
+    Firebase.RTDB.runStream();
 }
 
 void FirebaseSync::loop() {
@@ -256,13 +286,7 @@ void FirebaseSync::configStreamCallback(MultiPathStream stream) {
 
 void FirebaseSync::configStreamTimeoutCallback(bool timeout) {
     if (timeout) {
-        Serial.println("Config stream timed out, attempting to resume...");
-    }
-    if (globalFirebaseSync && !globalFirebaseSync->configStream.httpConnected()) {
-        Serial.printf("Config Stream Error code: %d, reason: %s\n",
-                      globalFirebaseSync->configStream.httpCode(),
-                      globalFirebaseSync->configStream.errorReason().c_str());
-        globalFirebaseSync->configStreamActive = false;
+        Serial.println("[fb] config stream timed out - library will resume it");
     }
 }
 
@@ -282,12 +306,6 @@ void FirebaseSync::controlStreamCallback(MultiPathStream stream) {
 
 void FirebaseSync::controlStreamTimeoutCallback(bool timeout) {
     if (timeout) {
-        Serial.println("Control stream timed out, attempting to resume...");
-    }
-    if (globalFirebaseSync && !globalFirebaseSync->controlStream.httpConnected()) {
-        Serial.printf("Control Stream Error code: %d, reason: %s\n",
-                      globalFirebaseSync->controlStream.httpCode(),
-                      globalFirebaseSync->controlStream.errorReason().c_str());
-        globalFirebaseSync->controlStreamActive = false;
+        Serial.println("[fb] control stream timed out - library will resume it");
     }
 }
