@@ -1,10 +1,34 @@
+// RadiantCoolingMonitor - Gateway ESP32 firmware
+// Migrated to FirebaseClient (Mobizt) - async RTDB + SSE streaming
+// Preserves all existing sensor acquisition, ESP-NOW control, and local automation.
+//
+// Firebase capabilities integrated:
+//   1. SET   - current telemetry, state, heartbeat  (FirebaseSync)
+//   2. UPDATE- device registry merge (FirebaseSync)
+//   3. PUSH  - historical records, events, alerts   (FirebaseSync)
+//   4. STREAM- SSE for config + control commands     (FirebaseManager)
+//   5. FCM   - notification publishing to RTDB,      (FirebaseMessaging)
+//              delivered by backend Cloud Function
 
 #include "Config.h"
 #include "TemperatureSensor.h"
 #include "WifiProvisioner.h"
 #include "EspNowTransport.h"
 #include "JsonProtocol.h"
+
+// New FirebaseClient-based modules
+// Define SSL_CLIENT before any Firebase includes
+#ifdef ESP32
+#include <WiFiClientSecure.h>
+#define SSL_CLIENT WiFiClientSecure
+#endif
+
+#include "FirebaseManager.h"
 #include "FirebaseSync.h"
+#include "FirebaseMessaging.h"
+#include <ArduinoJson.h>  // for JsonDocument
+
+// Existing modules
 #include "WeatherApi.h"
 #include "ClimateControl.h"
 #include "SettingsStore.h"
@@ -14,7 +38,7 @@
 #include <freertos/semphr.h>
 #include <time.h>
 
-// 4x ceiling DS18B20 - each sensor on its own 1-Wire bus (see PINS_CONFIG.h)
+// ── 4x ceiling DS18B20 sensors ─────────────────────────────────────────
 TemperatureSensor ceiling1(PIN_TEMP_CEILING_1, 1);
 TemperatureSensor ceiling2(PIN_TEMP_CEILING_2, 1);
 TemperatureSensor ceiling3(PIN_TEMP_CEILING_3, 1);
@@ -55,55 +79,56 @@ void readCeilingTemps(float* out) {
   }
 }
 
+// ── Component instances ────────────────────────────────────────────────
 WifiProvisioner wifi(WIFI_AP_NAME, PIN_WIFI_RESET_BUTTON);
 EspNowTransport espNow;
-FirebaseSync cloud;
+
+// NEW: FirebaseManager owns the app lifecycle, auth, and stream handlers
+FirebaseManager firebaseManager;
+FirebaseSync cloud;  // uses g_firebaseManager
+
+// FCM notifications: publish events to RTDB; backend delivers FCM
+FirebaseMessaging notifier;
+
 WeatherApi weather(WEATHER_LOCATION);
 SettingsStore settings;
 
+// ── Scheduling state ───────────────────────────────────────────────────
 unsigned long lastPublishMs = 0;
 unsigned long lastWeatherMs = 0;
+unsigned long lastHistoryPushMs = 0;
+unsigned long lastEventPushMs = 0;
 uint32_t seq = 0;
 
+// ── Control state (preserved from existing architecture) ──────────────
 ControlInputs inputs;
 ControlParams  params;
 DhConfig      dhConfig;
-bool pumpsOn = false;            // auto mode: compressor/SSR1 + outgoing pump/SSR2
+bool pumpsOn = false;
 unsigned long lastPumpCmdMs = 0;
-bool pumpCmdPending = true;      // force one command after boot / gateway restart
-bool dhConfigDirty = true;       // resend cached DH settings on first DH contact
+bool pumpCmdPending = true;
+bool dhConfigDirty = true;
 
-// The two physical outputs are controlled independently in manual mode:
-//   SSR1 = compressor + condenser fan (+ chiller pump)
-//   SSR2 = outgoing pump
-// Auto mode still switches both together with set_pumps.
 bool chillerCompressorOn = false;
 bool chillerOutgoingPumpOn = false;
 bool chillerOutputsKnown = false;
 bool manualCompressorOn = false;
 bool manualOutgoingPumpOn = false;
 bool manualOutputsKnown = false;
-bool manualCmdPending = false;   // assert manual outputs after a mode change
-bool autoSyncPending = false;    // force one set_pumps when returning to auto
-// Dehumidifier manual output (SSR on the DH peer). The DH board runs its own
-// humidity hysteresis in auto mode; in manual mode the app is the only writer.
+bool manualCmdPending = false;
+bool autoSyncPending = false;
 bool dhDehumidifierOn = false;
 bool dhOutputsKnown = false;
 bool manualDehumidifierOn = false;
 bool manualDhKnown = false;
 unsigned long lastDhCmdMs = 0;
-unsigned long lastManualWriteMs = 0;  // last app manual-output write
-// The chiller latches its own fail-safe and refuses "on" while a tank sensor is
-// disconnected. Mirror that here so auto mode stops demanding cooling (and the
-// dashboard does not alternate pumps on/off while the chiller stays off).
+unsigned long lastManualWriteMs = 0;
 bool chillerWaterFault = false;
 
-// Written by the cloud task and read by loop()/the serial console.
+// ── Cloud + weather shared state ──────────────────────────────────────
 volatile bool cloudOnlineFlag = false;
 bool wifiWasConnected = false;
 
-// Weather is fetched on the cloud task and consumed by the control loop, so
-// the snapshot is mutex-protected instead of racing floats across tasks.
 struct SharedWeather {
   bool  valid = false;
   float tempC = -100.0f;
@@ -152,11 +177,11 @@ bool weatherIsFresh() {
   return wx.valid && (millis() - wx.updatedMs < WEATHER_STALE_S * 1000UL);
 }
 
-// Control stream state tracking (avoid re-sending unchanged values)
+// ── Control stream state tracking ─────────────────────────────────────
 String lastCtrlMode = "";
 float  lastCtrlSetpoint = -999.0f;
 
-
+// ── ESP-NOW RX queue ──────────────────────────────────────────────────
 typedef struct {
   uint8_t mac[6];
   uint8_t data[250];
@@ -164,29 +189,15 @@ typedef struct {
 } EspNowRxPacket;
 QueueHandle_t espNowQueue;
 
-
-// ── Firebase cloud task ───────────────────────────────────────────────────
-// ALL Firebase + HTTPS-weather work runs here on a dedicated 20 KB stack. The
-// synchronous TLS handshakes (Firebase RTDB writes, stream (re)connects and
-// the WeatherAPI fetch) overflow the 8 KB loopTask stack - that was the
-// "Stack canary watchpoint triggered (loopTask)" panic. loop() only enqueues
-// path+json pairs; this task drains them (latest write per path wins) so a
-// burst of peer telemetry costs one connection open per path, not per packet.
+// ── Cloud task (dedicated 20 KB stack) ────────────────────────────────
 typedef struct {
   char path[96];
   char json[512];
-  // true = PATCH (merge into the node), false = PUT (replace the node).
-  // The device-registry heartbeat MUST merge: `radiant/devices/<SYSTEM_ID>`
-  // also holds the app-written `control` child, and a PUT there deletes it
-  // every telemetry cycle (which silently dropped the dashboard out of manual
-  // mode). Telemetry/weather nodes are owned by the gateway and use PUT.
-  bool merge;
+  bool merge;  // true = UPDATE (merge), false = SET (replace)
 } CloudWrite;
 
 QueueHandle_t cloudQueue = nullptr;
 static const uint8_t kCloudBatchMax = 8;
-// TLS handshakes (Firebase RTDB writes, stream (re)connects, WeatherAPI) need
-// far more than the 8 KB loopTask stack. This task owns them exclusively.
 static const uint32_t kCloudTaskStack = 20480;
 
 void enqueueCloudWrite(const String& path, const String& json,
@@ -201,14 +212,10 @@ void enqueueCloudWrite(const String& path, const String& json,
   }
 }
 
-volatile bool wxRequestDue = false;  // set by loop()/serial 'wx', consumed by cloudTask
-unsigned long lastKeyRefreshMs = 0;  // last WeatherAPI-key pull from Firebase
+volatile bool wxRequestDue = false;
+unsigned long lastKeyRefreshMs = 0;
 
-// The app publishes the WeatherAPI key at radiant/config/weather_key and the
-// config stream picks it up instantly - but a stream that dropped, a reboot
-// before the key existed, or a key set while the gateway was offline all left
-// the gateway with no key for good. So read the key back over REST too: retry
-// every minute while we have none, then refresh occasionally for rotations.
+// ── Weather key service ────────────────────────────────────────────────
 void serviceWeatherKey(bool force) {
   if (!cloud.isReady()) return;
 
@@ -220,8 +227,7 @@ void serviceWeatherKey(bool force) {
   String key;
   if (!cloud.readString(RadiantFirebaseConfig::getConfigWeatherKeyPath(), key)) {
     if (!haveKey) {
-      Serial.println("[weather] no WeatherAPI key yet - check radiant/config/weather_key "
-                     "(set it in the app) and that this gateway may read it");
+      Serial.println("[weather] no WeatherAPI key yet - check radiant/config/weather_key");
     }
     return;
   }
@@ -232,8 +238,7 @@ void serviceWeatherKey(bool force) {
                 haveKey ? "rotated" : "loaded", (unsigned)key.length());
 }
 
-// Publish the reading to its own node so the app has live outdoor weather
-// without waiting for the 5 s monitor telemetry cycle.
+// ── Weather publish ───────────────────────────────────────────────────
 void publishWeather(const WeatherConditions& wx) {
   JsonDocument doc;
   doc["location"]     = WEATHER_LOCATION;
@@ -245,7 +250,7 @@ void publishWeather(const WeatherConditions& wx) {
   doc["condition"]    = wx.condition;
   doc["is_day"]       = wx.isDay;
   doc["obs_epoch"]    = wx.obsEpoch;
-  doc["ts"]           = nowUnix();  // required by the database rules
+  doc["ts"]           = nowUnix();
   char json[448];
   serializeJson(doc, json, sizeof(json));
   cloud.setJson(
@@ -262,18 +267,16 @@ void doWeatherFetch() {
   WeatherConditions wx = weather.fetch();
   if (wx.ok) {
     weatherSet(wx);
-    Serial.printf("[weather] ok: temp=%.1fC dewpoint=%.1fC\n",
-                  wx.tempC, wx.dewPointC);
+    Serial.printf("[weather] ok: temp=%.1fC dewpoint=%.1fC\n", wx.tempC, wx.dewPointC);
     publishWeather(wx);
   } else {
     Serial.println("[weather] fetch failed (key missing or network error)");
-    lastKeyRefreshMs = 0;  // the key may have just been set - re-read at once
+    lastKeyRefreshMs = 0;
   }
 }
 
+// ── Cloud task ────────────────────────────────────────────────────────
 void cloudTask(void*) {
-  // Heap-allocated: kCloudBatchMax * sizeof(CloudWrite) is ~4.8 KB that must
-  // not sit on the same stack the TLS handshake needs.
   CloudWrite* batch = (CloudWrite*)malloc(kCloudBatchMax * sizeof(CloudWrite));
   if (!batch) {
     Serial.println("[cloud] batch alloc failed - cloud task stopped");
@@ -292,7 +295,6 @@ void cloudTask(void*) {
     if (wifiUp != wifiWasUp) {
       wifiWasUp = wifiUp;
       if (wifiUp) {
-        // Link just came back: try Firebase immediately, then fetch weather.
         everAttempted = false;
         retryDelayMs = CLOUD_RETRY_MS;
         Serial.println("[cloud] WiFi restored - reconnecting Firebase");
@@ -307,11 +309,13 @@ void cloudTask(void*) {
         everAttempted = true;
         lastInitAttemptMs = millis();
         Serial.println("[cloud] initializing Firebase...");
-        cloud.begin();
+        firebaseManager.begin();
         if (cloud.isReady()) {
           retryDelayMs = CLOUD_RETRY_MS;
           Serial.println("[cloud] Firebase ready");
-          wxRequestDue = true;  // re-read key + refresh weather straight away
+          // Initialize SSE streams once ready
+          firebaseManager.initializeStreams();
+          wxRequestDue = true;
         } else {
           retryDelayMs = min(retryDelayMs * 2UL, CLOUD_RETRY_MAX_MS);
           Serial.printf("[cloud] not ready - next attempt in %lu s\n",
@@ -319,18 +323,21 @@ void cloudTask(void*) {
         }
       }
 
-      cloud.loop();  // stream reads + reconnects + user stream callbacks
+      // Poll the app (auth + async tasks)
+      firebaseManager.loop();
       cloudOnlineFlag = cloud.isReady();
+
+      // Stream health check
+      firebaseManager.checkStreamHealth();
 
       if (wxRequestDue) {
         wxRequestDue = false;
-        serviceWeatherKey(true);  // the user asked - don't wait for the retry timer
+        serviceWeatherKey(true);
         doWeatherFetch();
       } else {
         serviceWeatherKey(false);
       }
     } else {
-      // No TLS, no Firebase and no weather work while the link is down.
       cloudOnlineFlag = false;
       if (wxRequestDue) {
         static unsigned long lastOfflineWxLogMs = 0;
@@ -341,20 +348,17 @@ void cloudTask(void*) {
       }
     }
 
+    // Drain the cloud write queue
     int n = 0;
     while (n < kCloudBatchMax &&
            xQueueReceive(cloudQueue, &batch[n], 0) == pdTRUE) {
       n++;
     }
     if (n == 0) {
-      // Idle: block up to 200 ms so the stream is still serviced promptly.
       if (xQueueReceive(cloudQueue, &batch[n], 200) == pdTRUE) n++;
     }
 
-    // Write the batch, but skip entries superseded by a newer write to the
-    // same path (latest wins) - bounds the number of connection opens. When
-    // offline the batch is simply dropped; fresh telemetry follows on
-    // reconnection.
+    // Write the batch (latest write per path wins)
     if (cloud.isReady()) {
       for (int i = 0; i < n; i++) {
         bool superseded = false;
@@ -373,12 +377,11 @@ void cloudTask(void*) {
         }
       }
     }
-    if (n > 0) vTaskDelay(pdMS_TO_TICKS(50));  // pace the connection opens
+    if (n > 0) vTaskDelay(pdMS_TO_TICKS(50));
   }
 }
 
-// lastCtrlMode is a heap String written from the cloud task (control stream
-// callback) and read from loopTask - guard it with a mutex.
+// ── Control mode tracking (mutex-protected) ──────────────────────────
 SemaphoreHandle_t modeMutex = nullptr;
 
 String getCtrlMode() {
@@ -396,12 +399,12 @@ void setCtrlMode(const String& m) {
   xSemaphoreGive(modeMutex);
 }
 
-
 uint32_t nowUnix() {
   time_t t = time(nullptr);
   return t > 1000000000UL ? (uint32_t)t : (uint32_t)(millis() / 1000UL);
 }
 
+// ── ESP-NOW send helpers ──────────────────────────────────────────────
 void sendTo(const uint8_t* mac, MsgType type, const JsonDocument& payload) {
   char buf[250];
   size_t n = JsonProtocol::encode(type, DEVICE_ID, ++seq, payload, buf, sizeof(buf));
@@ -417,7 +420,6 @@ void sendPumpCmd(bool on) {
   Serial.printf("[gateway] cmd chiller: set_pumps %s\n", on ? "on" : "off");
 }
 
-// Manual-mode individual outputs.
 void sendCompressorCmd(bool on) {
   JsonDocument payload;
   payload["cmd"]   = "set_compressor";
@@ -436,7 +438,6 @@ void sendOutgoingPumpCmd(bool on) {
   Serial.printf("[gateway] cmd chiller: set_outgoing_pump %s\n", on ? "on" : "off");
 }
 
-// Manual-mode dehumidifier SSR (on the DH peer).
 void sendDehumidifierCmd(bool on) {
   JsonDocument payload;
   payload["cmd"]   = "set_dehumidifier";
@@ -446,9 +447,6 @@ void sendDehumidifierCmd(bool on) {
   Serial.printf("[gateway] cmd dh: set_dehumidifier %s\n", on ? "on" : "off");
 }
 
-// Tell a peer which mode owns its outputs. The gateway is the only writer of
-// mode; peers use this flag to suppress their local automatic/fail-safe loops
-// while MANUAL is active, so they cannot toggle the SSRs behind the app's back.
 void sendChillerModeCmd() {
   JsonDocument payload;
   payload["cmd"]   = "set_mode";
@@ -467,9 +465,6 @@ void sendDhModeCmd() {
                 payload["value"].as<const char*>());
 }
 
-// Remember the app's mode + manual output commands in NVS. This is what keeps
-// MANUAL authoritative across a reboot/offline power cycle instead of letting
-// the firmware fall back to auto on its own.
 void persistControl() {
   ControlSnapshot snap;
   snap.mode             = getCtrlMode() == "manual" ? "manual" : "auto";
@@ -481,8 +476,6 @@ void persistControl() {
   settings.saveControl(snap);
 }
 
-// Resend the cached dehumidifier settings. The DH peer keeps them in RAM, so
-// this runs after either board reboots (and does not need Firebase).
 void sendDhConfig() {
   JsonDocument payload;
   payload["humidity_setpoint_pct"] = dhConfig.humiditySetpointPct;
@@ -492,13 +485,11 @@ void sendDhConfig() {
                 dhConfig.humiditySetpointPct, dhConfig.humidityDeadbandPct);
 }
 
-// Adopt the chiller's reported output state so a gateway reboot does not keep
-// a stale local view (auto hysteresis depends on the compressor state). Ignore
-// telemetry that may have been generated just before our own command.
+// ── State sync from peers ─────────────────────────────────────────────
 void syncChillerPumps(const JsonDocument& data) {
   const char* compressor = data["compressor"] | "";
   const char* pump       = data["outgoing_pump"] | "";
-  if (pump[0] == '\0') pump = data["pump1"] | "";  // older chiller firmware
+  if (pump[0] == '\0') pump = data["pump1"] | "";
   if (compressor[0] == '\0' && pump[0] == '\0') return;
 
   if (compressor[0] != '\0') {
@@ -519,9 +510,6 @@ void syncChillerPumps(const JsonDocument& data) {
   }
 }
 
-// Track the DH peer's reported SSR state. In auto this is informational (the
-// DH board runs its own humidity loop); in manual it is only used for the
-// dashboard, because the app's command remains the authority.
 void syncDhOutput(const JsonDocument& data) {
   const char* dehum = data["dehumidifier"] | "";
   if (dehum[0] == '\0') return;
@@ -529,6 +517,7 @@ void syncDhOutput(const JsonDocument& data) {
   dhOutputsKnown = true;
 }
 
+// ── ESP-NOW message handler ───────────────────────────────────────────
 void handleMessage(const uint8_t* mac, const uint8_t* data, size_t len) {
   if (len == 0 || len > 250 || !espNowQueue) return;
   EspNowRxPacket pkt;
@@ -546,12 +535,9 @@ void handleIncoming(IncomingMessage& msg) {
 
   if (msg.type == MsgType::Telemetry) {
     if (msg.src == "dh") {
-      inputs.indoorTempC       = msg.data["temp_c"] | -100.0f;
+      inputs.indoorTempC        = msg.data["temp_c"] | -100.0f;
       inputs.indoorHumidityPct = msg.data["humidity_pct"] | 0.0f;
       syncDhOutput(msg.data);
-      // Confirm the cached config once the peer is actually talking to us
-      // (the copy sent right after a stream update may have been lost while
-      // the DH board was still booting).
       if (dhConfigDirty) {
         sendDhConfig();
         dhConfigDirty = false;
@@ -588,7 +574,6 @@ void handleIncoming(IncomingMessage& msg) {
       enqueueCloudWrite(path, json);
     }
   } else if (msg.type == MsgType::Status) {
-    // A peer rebooted (or just came up): restore the state it cannot know.
     if (msg.src == "chiller") {
       sendChillerModeCmd();
       if (getCtrlMode() == "manual" && manualOutputsKnown) {
@@ -607,97 +592,94 @@ void handleIncoming(IncomingMessage& msg) {
   }
 }
 
-// ── Config Stream Callback (SmartFan MultiPathStream style) ──
-void onConfigStream(MultiPathStream stream) {
+// ═══════════════════════════════════════════════════════════════════
+//  NEW: SSE stream handlers (FirebaseClient-style StreamEventData)
+// ═══════════════════════════════════════════════════════════════════
+
+// Parse a switch value ("on"/"off", "true"/"false", "1"/"0")
+static bool parseSwitchValue(const String& value, bool& ok) {
+  String v = value;
+  v.replace("\"", "");
+  v.trim();
+  if (v == "on" || v == "true" || v == "1") { ok = true;  return true; }
+  if (v == "off" || v == "false" || v == "0") { ok = false; return true; }
+  ok = false;
+  return false;
+}
+
+// ── Config stream callback ────────────────────────────────────────────
+// Handles: control params, weather key, dehumidifier config
+void onConfigStream(const StreamEventData& stream) {
   Serial.printf("[config] %s -> %s\n", stream.dataPath.c_str(), stream.value.c_str());
 
-  // Handle control params
-  if (stream.get("/control/params/comfort_setpoint_c")) {
+  if (stream.get("control/params/comfort_setpoint_c")) {
     params.comfortSetpointC = stream.value.toFloat();
     Serial.printf("[config] comfort_setpoint_c = %.1f\n", params.comfortSetpointC);
   }
-  if (stream.get("/control/params/dewpoint_margin_c")) {
+  if (stream.get("control/params/dewpoint_margin_c")) {
     params.dewPointMarginC = stream.value.toFloat();
     Serial.printf("[config] dewpoint_margin_c = %.1f\n", params.dewPointMarginC);
   }
-  if (stream.get("/control/params/weather_cool_temp_c")) {
+  if (stream.get("control/params/weather_cool_temp_c")) {
     params.weatherCoolTempC = stream.value.toFloat();
     Serial.printf("[config] weather_cool_temp_c = %.1f\n", params.weatherCoolTempC);
   }
   settings.saveParams(params);
 
-  // Handle weather key update
-  if (stream.get("/weather_key")) {
+  if (stream.get("weather_key")) {
     String key = stream.value;
     key.replace("\"", "");
     key.trim();
     if (key.length() > 0) {
       weather.setKey(key.c_str());
-      lastKeyRefreshMs = millis();  // no need for the REST re-read now
-      wxRequestDue = true;          // fetch immediately with the new key
+      lastKeyRefreshMs = millis();
+      wxRequestDue = true;
       Serial.println("[config] weather key updated");
     }
   }
 
-  // Handle dehumidifier config (full object or individual fields)
+  // Dehumidifier config
   bool dhChanged = false;
-  if (stream.get("/dh/humidity_setpoint_pct")) {
+  if (stream.get("dh/humidity_setpoint_pct")) {
     float v = stream.value.toFloat();
     if (v > 0.0f && v <= 100.0f) {
       dhConfig.humiditySetpointPct = v;
       dhChanged = true;
     }
   }
-  if (stream.get("/dh/humidity_deadband_pct")) {
+  if (stream.get("dh/humidity_deadband_pct")) {
     float v = stream.value.toFloat();
     if (v >= 0.0f && v <= 30.0f) {
       dhConfig.humidityDeadbandPct = v;
       dhChanged = true;
     }
   }
-  if (stream.get("/dh")) {
-    // Full dh object received
-    FirebaseJson json;
-    FirebaseJsonData result;
-    json.setJsonData(stream.value);
-
-    float setpoint = dhConfig.humiditySetpointPct;
-    float deadband = dhConfig.humidityDeadbandPct;
-    if (json.get(result, "humidity_setpoint_pct")) setpoint = result.to<float>();
-    if (json.get(result, "humidity_deadband_pct")) deadband = result.to<float>();
-
-    dhConfig.humiditySetpointPct = setpoint;
-    dhConfig.humidityDeadbandPct = deadband;
-    dhChanged = true;
+  if (stream.get("dh")) {
+    // Full dh object received as JSON string
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, stream.value);
+    if (err == DeserializationError::Ok) {
+      if (doc.containsKey("humidity_setpoint_pct"))
+        dhConfig.humiditySetpointPct = doc["humidity_setpoint_pct"] | dhConfig.humiditySetpointPct;
+      if (doc.containsKey("humidity_deadband_pct"))
+        dhConfig.humidityDeadbandPct = doc["humidity_deadband_pct"] | dhConfig.humidityDeadbandPct;
+      dhChanged = true;
+    }
   }
   if (dhChanged) {
-    dhConfigDirty = true;  // confirm on the next DH telemetry as well
+    dhConfigDirty = true;
     settings.saveDh(dhConfig);
     sendDhConfig();
   }
 }
 
-static bool parseSwitchValue(String value, bool& ok) {
-  value.replace("\"", "");
-  value.trim();
-  if (value == "on" || value == "true" || value == "1") {
-    ok = true;
-    return true;
-  }
-  if (value == "off" || value == "false" || value == "0") {
-    ok = true;
-    return false;
-  }
-  ok = false;
-  return false;
-}
-
-// ── Control Stream Callback (SmartFan MultiPathStream style) ──
-void onControlStream(MultiPathStream stream) {
+// ── Control stream callback ───────────────────────────────────────────
+// Handles: pumps, compressor, outgoing_pump, dehumidifier, mode, setpoints
+void onControlStream(const StreamEventData& stream) {
   Serial.printf("[control] %s -> %s\n", stream.dataPath.c_str(), stream.value.c_str());
 
-  // Combined command (old app / API). In manual mode it drives both outputs.
-  if (stream.get("/pumps")) {
+  // Combined pumps command
+  if (stream.get("pumps")) {
     bool ok = false;
     const bool on = parseSwitchValue(stream.value, ok);
     if (ok) {
@@ -710,18 +692,14 @@ void onControlStream(MultiPathStream stream) {
       lastManualWriteMs = millis();
       persistControl();
       if (getCtrlMode() == "manual") {
-        Serial.printf("[control] both outputs %s commanded from dashboard\n",
-                      on ? "ON" : "OFF");
-        // set_pumps is ignored by the chiller while MANUAL is active, so use
-        // the two per-output commands the manual mode is defined by.
         sendCompressorCmd(on);
         sendOutgoingPumpCmd(on);
       }
     }
   }
 
-  // Manual mode: SSR1 = compressor + condenser fan (+ chiller pump).
-  if (stream.get("/compressor")) {
+  // Compressor (SSR1)
+  if (stream.get("compressor")) {
     bool ok = false;
     const bool on = parseSwitchValue(stream.value, ok);
     if (ok) {
@@ -731,16 +709,12 @@ void onControlStream(MultiPathStream stream) {
       chillerCompressorOn = on;
       lastManualWriteMs = millis();
       persistControl();
-      if (getCtrlMode() == "manual") {
-        Serial.printf("[control] compressor + fan %s commanded from dashboard\n",
-                      on ? "ON" : "OFF");
-        sendCompressorCmd(on);
-      }
+      if (getCtrlMode() == "manual") sendCompressorCmd(on);
     }
   }
 
-  // Manual mode: SSR2 = outgoing pump.
-  if (stream.get("/outgoing_pump")) {
+  // Outgoing pump (SSR2)
+  if (stream.get("outgoing_pump")) {
     bool ok = false;
     const bool on = parseSwitchValue(stream.value, ok);
     if (ok) {
@@ -750,16 +724,12 @@ void onControlStream(MultiPathStream stream) {
       chillerOutgoingPumpOn = on;
       lastManualWriteMs = millis();
       persistControl();
-      if (getCtrlMode() == "manual") {
-        Serial.printf("[control] outgoing pump %s commanded from dashboard\n",
-                      on ? "ON" : "OFF");
-        sendOutgoingPumpCmd(on);
-      }
+      if (getCtrlMode() == "manual") sendOutgoingPumpCmd(on);
     }
   }
 
-  // Manual mode: dehumidifier SSR on the DH peer.
-  if (stream.get("/dehumidifier")) {
+  // Dehumidifier (DH peer)
+  if (stream.get("dehumidifier")) {
     bool ok = false;
     const bool on = parseSwitchValue(stream.value, ok);
     if (ok) {
@@ -769,18 +739,12 @@ void onControlStream(MultiPathStream stream) {
       dhDehumidifierOn = on;
       lastManualWriteMs = millis();
       persistControl();
-      if (getCtrlMode() == "manual") {
-        Serial.printf("[control] dehumidifier %s commanded from dashboard\n",
-                      on ? "ON" : "OFF");
-        sendDehumidifierCmd(on);
-      }
+      if (getCtrlMode() == "manual") sendDehumidifierCmd(on);
     }
   }
 
-  // Handle mode change (auto/manual). Only accept an explicit command: a
-  // delete/empty event on the control node (for example while clearing stale
-  // data) must not silently flip a running manual session back to auto.
-  if (stream.get("/mode")) {
+  // Mode change
+  if (stream.get("mode")) {
     String newMode = stream.value;
     newMode.replace("\"", "");
     newMode.trim();
@@ -788,18 +752,13 @@ void onControlStream(MultiPathStream stream) {
 
     String currentMode = getCtrlMode();
     if (newMode != "auto" && newMode != "manual") {
-      Serial.printf("[control] Ignoring invalid mode value '%s'\n",
-                    newMode.c_str());
+      Serial.printf("[control] Ignoring invalid mode value '%s'\n", newMode.c_str());
     } else if (newMode != currentMode) {
       Serial.printf("[control] Mode changed: '%s' -> '%s'\n",
                     currentMode.c_str(), newMode.c_str());
       setCtrlMode(newMode);
 
       if (newMode == "manual") {
-        // The app writes the output states together with the mode switch. If
-        // those events arrived first, keep them; otherwise adopt what the
-        // plant is currently doing so a stale command from an earlier session
-        // cannot start the compressor unexpectedly.
         const bool freshManualCmd = lastManualWriteMs != 0 &&
                                     millis() - lastManualWriteMs < 2000UL;
         if (!freshManualCmd) {
@@ -810,91 +769,76 @@ void onControlStream(MultiPathStream stream) {
           manualDhKnown        = dhOutputsKnown;
         }
         manualCmdPending = manualOutputsKnown || manualDhKnown;
-        Serial.println("[control] Switched to MANUAL mode");
       } else {
         autoSyncPending = true;
-        Serial.println("[control] Switched to AUTO mode");
       }
 
-      // Tell both peers who owns the outputs. Peers suppress their local
-      // automatic/fail-safe loops while MANUAL is active.
       sendChillerModeCmd();
       sendDhModeCmd();
       persistControl();
     }
   }
 
-  // Handle comfort setpoint change
-  if (stream.get("/comfort_setpoint_c")) {
+  // Comfort setpoint
+  if (stream.get("comfort_setpoint_c")) {
     float val = stream.value.toFloat();
     if (val > 0 && val != lastCtrlSetpoint) {
-      Serial.printf("[control] Comfort setpoint changed: %.1f -> %.1f\n",
-                    lastCtrlSetpoint, val);
       lastCtrlSetpoint = val;
       params.comfortSetpointC = val;
     }
   }
 
-  // Handle dewpoint margin change
-  if (stream.get("/dewpoint_margin_c")) {
+  // Dewpoint margin
+  if (stream.get("dewpoint_margin_c")) {
     float val = stream.value.toFloat();
-    if (val > 0) {
-      Serial.printf("[control] Dewpoint margin changed to: %.1f\n", val);
-      params.dewPointMarginC = val;
-    }
+    if (val > 0) params.dewPointMarginC = val;
   }
 
-  // Handle weather cool temp change
-  if (stream.get("/weather_cool_temp_c")) {
+  // Weather cool temp
+  if (stream.get("weather_cool_temp_c")) {
     float val = stream.value.toFloat();
-    if (val > 0) {
-      Serial.printf("[control] Weather cool temp changed to: %.1f\n", val);
-      params.weatherCoolTempC = val;
-    }
+    if (val > 0) params.weatherCoolTempC = val;
   }
   settings.saveParams(params);
 
-  // Handle dehumidifier setpoints forwarded to DH controller
+  // Dehumidifier setpoints (forwarded to DH)
   bool dhChanged = false;
-  if (stream.get("/dh/humidity_setpoint_pct")) {
+  if (stream.get("dh/humidity_setpoint_pct")) {
     float v = stream.value.toFloat();
-    if (v > 0.0f && v <= 100.0f) {
-      dhConfig.humiditySetpointPct = v;
-      dhChanged = true;
-    }
+    if (v > 0.0f && v <= 100.0f) { dhConfig.humiditySetpointPct = v; dhChanged = true; }
   }
-  if (stream.get("/dh/humidity_deadband_pct")) {
+  if (stream.get("dh/humidity_deadband_pct")) {
     float v = stream.value.toFloat();
-    if (v >= 0.0f && v <= 30.0f) {
-      dhConfig.humidityDeadbandPct = v;
-      dhChanged = true;
-    }
-  }
-  if (stream.get("/dh")) {
-    FirebaseJson json;
-    FirebaseJsonData result;
-    json.setJsonData(stream.value);
-
-    float setpoint = dhConfig.humiditySetpointPct;
-    float deadband = dhConfig.humidityDeadbandPct;
-    if (json.get(result, "humidity_setpoint_pct")) setpoint = result.to<float>();
-    if (json.get(result, "humidity_deadband_pct")) deadband = result.to<float>();
-
-    dhConfig.humiditySetpointPct = setpoint;
-    dhConfig.humidityDeadbandPct = deadband;
-    dhChanged = true;
+    if (v >= 0.0f && v <= 30.0f) { dhConfig.humidityDeadbandPct = v; dhChanged = true; }
   }
   if (dhChanged) {
-    dhConfigDirty = true;  // confirm on the next DH telemetry as well
+    dhConfigDirty = true;
     settings.saveDh(dhConfig);
     sendDhConfig();
   }
 }
 
-// ── Serial test console ──────────────────────────────────────────────────
-// Open the Serial Monitor at 115200 baud with "Newline" line ending and type
-// one of the commands below (then 'help') to exercise each component by hand.
+// ── FCM notification publisher (via FirebaseMessaging) ──────────────────
+void pushEvent(const char* eventType, const char* message) {
+  if (!cloudOnlineFlag) return;
 
+  // Map string event type to FcmEvent enum
+  FcmEvent event = FcmEvent::CRITICAL_CONDITION; // default
+  if (strcmp(eventType, "state_change") == 0) {
+    if (strcmp(message, "cooling_activated") == 0) event = FcmEvent::COOLING_ACTIVATED;
+    else if (strcmp(message, "cooling_deactivated") == 0) event = FcmEvent::COOLING_DEACTIVATED;
+  } else if (strcmp(eventType, "system_started") == 0) event = FcmEvent::SYSTEM_STARTED;
+  else if (strcmp(eventType, "system_stopped") == 0) event = FcmEvent::SYSTEM_STOPPED;
+  else if (strcmp(eventType, "water_temp_abnormal") == 0) event = FcmEvent::WATER_TEMP_ABNORMAL;
+  else if (strcmp(eventType, "sensor_malfunction") == 0) event = FcmEvent::SENSOR_MALFUNCTION;
+  else if (strcmp(eventType, "pump_malfunction") == 0) event = FcmEvent::PUMP_MALFUNCTION;
+  else if (strcmp(eventType, "communication_failure") == 0) event = FcmEvent::COMM_FAILURE;
+  else if (strcmp(eventType, "protection_triggered") == 0) event = FcmEvent::PROTECTION_TRIGGERED;
+
+  notifier.publish(event, message);
+}
+
+// ── Serial test console ───────────────────────────────────────────────
 void handleSendResult(const uint8_t* mac, bool success) {
   Serial.printf("[espnow] tx %s -> %02X:%02X:%02X:%02X:%02X:%02X\n",
                 success ? "OK  " : "FAIL",
@@ -905,14 +849,15 @@ void printTestHelp() {
   Serial.println();
   Serial.println("=== RadiantCoolingMonitor test console ===");
   Serial.println("help                  - show this menu");
-  Serial.println("temps                 - read all 4 ceiling DS18B20 sensors (1 bus each)");
+  Serial.println("temps                 - read all 4 ceiling DS18B20 sensors");
   Serial.println("temp <0-3>            - read one ceiling sensor by index");
   Serial.printf("button                - read WiFi reset button (GPIO %d) once\n", PIN_WIFI_RESET_BUTTON);
   Serial.println("button test           - watch button press/release edges for 10 s");
-  Serial.println("wifi                  - WiFi status (SSID / IP / RSSI / MAC)");
+  Serial.println("wifi                  - WiFi status");
+  Serial.println("wifi reset            - clear saved network, reboot into setup portal");
   Serial.println("wx                    - fetch outdoor weather now");
   Serial.println("mode manual|auto      - switch control mode");
-  Serial.println("pumps on|off          - send combined set_pumps to chiller (ESP-NOW TX test)");
+  Serial.println("pumps on|off          - send combined set_pumps to chiller");
   Serial.println("compressor on|off     - send SSR1 compressor + condenser fan cmd");
   Serial.println("outgoing on|off       - send SSR2 outgoing pump cmd");
   Serial.println("dehumidifier on|off   - send DH SSR cmd");
@@ -922,13 +867,12 @@ void printTestHelp() {
   Serial.println();
 }
 
-// Read the 4 ceiling DS18B20 sensors (one 1-Wire bus each) - all, or one index.
 void testReadTemps(uint8_t onlyIndex, bool single) {
   if (single) {
     TemperatureSensor* req = ceilingSensor(onlyIndex);
     if (!req) return;
     req->requestTemperatures();
-    delay(750); // DS18B20 12-bit conversion time
+    delay(750);
   } else {
     requestCeilingTemps();
     delay(750);
@@ -940,17 +884,13 @@ void testReadTemps(uint8_t onlyIndex, bool single) {
     if (!s) continue;
     float c = s->readC(0);
     if (c <= DEVICE_DISCONNECTED_C) {
-      Serial.printf("[test] ceiling_%d (GPIO%d) = DISCONNECTED (%.1f C) - check sensor / wiring / 4.7k pull-up\n",
-                    i + 1, kCeilingPins[i], c);
+      Serial.printf("[test] ceiling_%d (GPIO%d) = DISCONNECTED\n", i + 1, kCeilingPins[i]);
     } else if (c == 85.0f) {
-      Serial.printf("[test] ceiling_%d (GPIO%d) = 85.0 C - power-on value, check supply & pull-up\n",
-                    i + 1, kCeilingPins[i]);
+      Serial.printf("[test] ceiling_%d (GPIO%d) = 85.0 C - power-on value\n", i + 1, kCeilingPins[i]);
     } else if (c <= kTempValidLoC || c >= kTempValidHiC) {
-      Serial.printf("[test] ceiling_%d (GPIO%d) = %.2f C - OUT OF RANGE\n",
-                    i + 1, kCeilingPins[i], c);
+      Serial.printf("[test] ceiling_%d (GPIO%d) = %.2f C - OUT OF RANGE\n", i + 1, kCeilingPins[i], c);
     } else {
-      Serial.printf("[test] ceiling_%d (GPIO%d) = %.2f C - OK\n",
-                    i + 1, kCeilingPins[i], c);
+      Serial.printf("[test] ceiling_%d (GPIO%d) = %.2f C - OK\n", i + 1, kCeilingPins[i], c);
     }
   }
 }
@@ -964,86 +904,62 @@ void handleSerialCommand() {
 
   if (cmd == "help" || cmd == "?") {
     printTestHelp();
-
   } else if (cmd == "temps") {
     Serial.println("[test] reading all 4 ceiling DS18B20 sensors...");
     testReadTemps(0, false);
-
-  } else if (cmd == "temp") {
-    Serial.println("[test] usage: temp <0-3>  (e.g. temp 2)");
-
   } else if (cmd.startsWith("temp ")) {
     String arg = cmd.substring(5);
     arg.trim();
     if (arg.length() > 0 && arg.charAt(0) >= '0' && arg.charAt(0) <= '9') {
       int idx = arg.toInt();
-      if (idx >= 0 && idx < TEMP_COUNT) {
-        Serial.printf("[test] reading ceiling_%d sensor...\n", idx + 1);
-        testReadTemps((uint8_t)idx, true);
-      } else {
-        Serial.printf("[test] bad index %d - valid range 0..%d\n", idx, (int)TEMP_COUNT - 1);
-      }
-    } else {
-      Serial.println("[test] usage: temp <0-3>  (e.g. temp 2)");
+      if (idx >= 0 && idx < TEMP_COUNT) testReadTemps((uint8_t)idx, true);
     }
-
   } else if (cmd == "button") {
     int v = digitalRead(PIN_WIFI_RESET_BUTTON);
-    Serial.printf("[test] button GPIO%d = %s (%s)\n", PIN_WIFI_RESET_BUTTON,
-                  v == LOW ? "LOW" : "HIGH",
+    Serial.printf("[test] button GPIO%d = %s\n", PIN_WIFI_RESET_BUTTON,
                   v == LOW ? "PRESSED" : "released");
-
   } else if (cmd == "button test" || cmd == "button watch") {
-    Serial.printf("[test] watching GPIO%d for 10 s - press / release the button now\n",
-                  PIN_WIFI_RESET_BUTTON);
-    Serial.println("[test] (WiFi erase only triggers AFTER this test, if held 3 s)");
+    Serial.printf("[test] watching GPIO%d for 10 s\n", PIN_WIFI_RESET_BUTTON);
     unsigned long startMs = millis();
     int last = digitalRead(PIN_WIFI_RESET_BUTTON);
     unsigned long pressMs = 0;
-    Serial.printf("[test] start state: %s\n", last == LOW ? "PRESSED" : "released");
     while (millis() - startMs < 10000UL) {
       int v = digitalRead(PIN_WIFI_RESET_BUTTON);
       if (v != last) {
-        if (v == LOW) {
-          pressMs = millis();
-          Serial.println("[test] edge: PRESSED");
-        } else {
-          Serial.printf("[test] edge: RELEASED after %lu ms\n", millis() - pressMs);
-        }
+        if (v == LOW) pressMs = millis();
         last = v;
       }
       delay(10);
     }
-    if (last == LOW) {
-      Serial.printf("[test] watch ended - button still held %lu ms (release it now!)\n",
-                    millis() - pressMs);
-    } else {
-      Serial.println("[test] watch finished");
-    }
-
   } else if (cmd == "wifi") {
-    const bool wxFresh = weatherIsFresh();
-    Serial.printf("[test] wifi %s | cloud=%s | weather=%s | ssid=%s | ip=%s | rssi=%d dBm | ap_ch=%u | espnow_ch=%u | mac=%s\n",
+    Serial.printf("[test] wifi %s | cloud=%s | ssid=%s | ip=%s | rssi=%d dBm\n",
                   wifi.connected() ? "CONNECTED" : "DISCONNECTED",
                   cloudOnlineFlag ? "READY" : "offline",
-                  wxFresh ? "valid" : "none",
                   WiFi.SSID().c_str(),
                   wifi.localIP().c_str(),
-                  WiFi.RSSI(),
-                  (unsigned)WiFi.channel(),
-                  (unsigned)espNow.channel(),
-                  WiFi.macAddress().c_str());
-
+                  WiFi.RSSI());
+  } else if (cmd == "wifi reset") {
+    // Same routine as the reset button: outputs OFF, erase saved network,
+    // reboot into the setup portal so you can re-provision.
+    Serial.println("[test] wifi reset - outputs OFF, clearing saved network");
+    pumpsOn = false;
+    if (getCtrlMode() == "manual") {
+      sendCompressorCmd(false);
+      sendOutgoingPumpCmd(false);
+      sendDehumidifierCmd(false);
+    } else {
+      sendPumpCmd(false);
+    }
+    delay(500);
+    Serial.println("[test] rebooting into setup portal...");
+    Serial.flush();
+    wifi.restart();
   } else if (cmd == "wx") {
     if (!wifi.connected()) {
-      Serial.println("[test] WiFi is offline - request queued until the link returns");
+      Serial.println("[test] WiFi is offline - request queued");
     }
-    Serial.println("[test] fetching outdoor weather (on the cloud task)...");
-    if (!weather.hasKey()) {
-      Serial.println("[test] warning: no weather API key stored (set /weather_key in Firebase)");
-    }
-    wxRequestDue = true;  // HTTPS fetch must run on the cloud task, not here
-
+    Serial.println("[test] fetching outdoor weather...");
+    wxRequestDue = true;
   } else if (cmd.startsWith("mode ")) {
     String m = cmd.substring(5);
     m.trim();
@@ -1056,18 +972,13 @@ void handleSerialCommand() {
         manualDehumidifierOn = dhDehumidifierOn;
         manualDhKnown = dhOutputsKnown;
         manualCmdPending = manualOutputsKnown || manualDhKnown;
-        Serial.println("[test] mode -> manual (auto pump control suspended)");
       } else {
         autoSyncPending = true;
-        Serial.println("[test] mode -> auto");
       }
       sendChillerModeCmd();
       sendDhModeCmd();
       persistControl();
-    } else {
-      Serial.println("[test] usage: mode manual | mode auto");
     }
-
   } else if (cmd.startsWith("pumps ")) {
     String v = cmd.substring(6);
     v.trim();
@@ -1084,12 +995,8 @@ void handleSerialCommand() {
         sendOutgoingPumpCmd(on);
       } else {
         sendPumpCmd(on);
-        Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
       }
-    } else {
-      Serial.println("[test] usage: pumps on | pumps off");
     }
-
   } else if (cmd.startsWith("compressor ")) {
     String v = cmd.substring(11);
     v.trim();
@@ -1100,30 +1007,18 @@ void handleSerialCommand() {
       chillerCompressorOn = on;
       persistControl();
       sendCompressorCmd(on);
-      if (getCtrlMode() != "manual") {
-        Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
-      }
-    } else {
-      Serial.println("[test] usage: compressor on | compressor off");
     }
-
   } else if (cmd.startsWith("outgoing ")) {
     String v = cmd.substring(9);
     v.trim();
     if (v == "on" || v == "off") {
-      bool on = (v == "on");
+      bool on = (v == "off" ? false : true);
       manualOutgoingPumpOn = on;
       manualOutputsKnown = true;
       chillerOutgoingPumpOn = on;
       persistControl();
       sendOutgoingPumpCmd(on);
-      if (getCtrlMode() != "manual") {
-        Serial.println("[test] note: mode is AUTO - control loop may override this; send 'mode manual' first");
-      }
-    } else {
-      Serial.println("[test] usage: outgoing on | outgoing off");
     }
-
   } else if (cmd.startsWith("dehumidifier ")) {
     String v = cmd.substring(13);
     v.trim();
@@ -1134,40 +1029,28 @@ void handleSerialCommand() {
       dhDehumidifierOn = on;
       persistControl();
       sendDehumidifierCmd(on);
-      if (getCtrlMode() != "manual") {
-        Serial.println("[test] note: mode is AUTO - DH humidity loop may override this; send 'mode manual' first");
-      }
-    } else {
-      Serial.println("[test] usage: dehumidifier on | dehumidifier off");
     }
-
   } else if (cmd.startsWith("espnow ")) {
     String peer = cmd.substring(7);
     peer.trim();
     const uint8_t* mac = nullptr;
-    if      (peer == "chiller") mac = PEER_CHILLER;
-    else if (peer == "dh")      mac = PEER_DEHUM;
-    if (!mac) {
-      Serial.println("[test] usage: espnow chiller | espnow dh");
-    } else {
+    if (peer == "chiller") mac = PEER_CHILLER;
+    else if (peer == "dh") mac = PEER_DEHUM;
+    if (mac) {
       JsonDocument payload;
-      payload["cmd"] = "ping"; // peers log "unknown cmd: ping" when it arrives
-      Serial.printf("[test] sending ESP-NOW ping to %s...\n", peer.c_str());
+      payload["cmd"] = "ping";
       sendTo(mac, MsgType::Cmd, payload);
-      Serial.println("[test] expect '[espnow] tx OK -> ..' here and 'unknown cmd: ping' on the peer");
     }
-
   } else if (cmd == "status") {
     String mode = getCtrlMode();
     const bool wxFresh = weatherIsFresh();
     Serial.println("=== RadiantCoolingMonitor status ===");
-    Serial.printf("mode=%s  pumps=%s  wifi=%s  cloud=%s  weather=%s  control=%s\n",
+    Serial.printf("mode=%s  pumps=%s  wifi=%s  cloud=%s  weather=%s\n",
                   mode.length() > 0 ? mode.c_str() : "auto",
                   pumpsOn ? "on" : "off",
                   wifi.connected() ? "up" : "down",
                   cloudOnlineFlag ? "ready" : "offline",
-                  wxFresh ? "valid" : "none",
-                  wxFresh ? "weather+sensors" : "sensors-only");
+                  wxFresh ? "valid" : "none");
     Serial.printf("supply=%.2f C  return=%.2f C  coldest_pipe=%.2f C  water=%.2f C\n",
                   inputs.supplyTempC, inputs.returnTempC, inputs.coldestPipeC, inputs.waterTempC);
     Serial.printf("indoor=%.2f C %.1f %%RH  outdoor=%.2f C dew=%.2f C\n",
@@ -1175,24 +1058,18 @@ void handleSerialCommand() {
                   inputs.outdoorTempC, inputs.outdoorDewPointC);
     Serial.printf("setpoint=%.1f C  dewpoint_margin=%.1f C  weather_cool=%.1f C\n",
                   params.comfortSetpointC, params.dewPointMarginC, params.weatherCoolTempC);
-    Serial.printf("manual: comp=%d pump=%d dh=%d (known comp=%d dh=%d)\n",
-                  manualCompressorOn, manualOutgoingPumpOn, manualDehumidifierOn,
-                  manualOutputsKnown, manualDhKnown);
-    Serial.printf("wifi=%s  ip=%s  espnow_ch=%u\n",
-                  wifi.connected() ? "up" : "down",
-                  wifi.localIP().c_str(),
-                  (unsigned)espNow.channel());
-
   } else if (cmd == "reboot" || cmd == "restart") {
     Serial.println("[test] rebooting...");
     Serial.flush();
     ESP.restart();
-
   } else {
-    Serial.printf("[test] unknown command '%s' - type 'help' for the list\n", cmd.c_str());
+    Serial.printf("[test] unknown command '%s'\n", cmd.c_str());
   }
 }
 
+// ═══════════════════════════════════════════════════════════════════
+//  setup()
+// ═══════════════════════════════════════════════════════════════════
 void setup() {
   Serial.begin(115200);
 
@@ -1201,10 +1078,7 @@ void setup() {
   modeMutex   = xSemaphoreCreateMutex();
   wxMutex     = xSemaphoreCreateMutex();
 
-  // Load the last settings received from the app so an offline power cycle
-  // keeps the tuned values instead of reverting to the compiled defaults.
-  // The mode + manual outputs are restored too: an app-selected MANUAL session
-  // must survive a reboot instead of the firmware silently returning to auto.
+  // Load settings from NVS
   settings.begin();
   ControlSnapshot savedControl;
   settings.load(params, dhConfig, savedControl);
@@ -1226,8 +1100,7 @@ void setup() {
 
   beginCeilings();
 
-  // Start the local mesh first: ESP-NOW is the control path and works with no
-  // router at all. begin() pins the radio when the station is not associated.
+  // Start ESP-NOW mesh
   if (!espNow.begin(ESP_NOW_CHANNEL)) {
     Serial.println("ESP-NOW init failed");
     return;
@@ -1235,13 +1108,9 @@ void setup() {
   espNow.addPeer(PEER_CHILLER);
   espNow.addPeer(PEER_DEHUM);
   espNow.onReceive(handleMessage);
-  espNow.onSend(handleSendResult); // serial TX feedback for ESP-NOW tests
+  espNow.onSend(handleSendResult);
 
-  // Fail-safe before any blocking provisioning step: never leave the chiller
-  // running while this gateway is unreachable. loop() re-sends as needed.
-  // In MANUAL mode the app owns the outputs, so restore the persisted manual
-  // state instead of forcing the plant off (the firmware must not toggle the
-  // SSRs behind the app's back).
+  // Fail-safe: stop the plant before any blocking step
   sendChillerModeCmd();
   sendDhModeCmd();
   if (getCtrlMode() == "manual") {
@@ -1254,32 +1123,40 @@ void setup() {
     sendPumpCmd(false);
   }
 
-  // Best effort only. With saved credentials this returns immediately and the
-  // association runs in the background; a failure never reboots the board.
+  // WiFi (best effort - never reboots the board)
   if (!wifi.begin(ESP_NOW_CHANNEL)) {
     Serial.println("[wifi] not configured/reachable - local sensor control active");
   }
-  configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+  // NOTE: configTime()/SNTP is intentionally NOT used on this board. With
+  // CONFIG_LWIP_TCPIP_CORE_LOCKING enabled, the SNTP UDP socket is driven
+  // through the lwIP DNS "backup server" path during Firebase's TLS/DNS
+  // reconnect on the Wi-Fi down->up transition and asserts
+  // udp_new_ip_type ("Required to lock TCPIP core functionality!"). The
+  // nowUnix() fallback keeps telemetry timestamps valid without SNTP.
 
-  // Register stream handlers before begin()
-  cloud.setConfigStreamHandler(onConfigStream);
-  cloud.setControlStreamHandler(onControlStream);
+  // Register SSE stream handlers BEFORE begin()
+  firebaseManager.setConfigStreamHandler(onConfigStream);
+  firebaseManager.setControlStreamHandler(onControlStream);
 
-  // Firebase (auth + token + stream TLS handshakes) and the WeatherAPI HTTPS
-  // fetch run ONLY on the cloud task - never on this 8 KB loopTask stack.
+  // Initialize FirebaseMessaging
+  notifier.begin();
+
+  // Firebase + weather run on the dedicated cloud task
   xTaskCreate(cloudTask, "cloud", kCloudTaskStack, nullptr, 1, nullptr);
 
   Serial.println("[mode] local control active (cloud/weather optional)");
   Serial.println("[test] type 'help' for the serial test console");
 }
 
+// ═══════════════════════════════════════════════════════════════════
+//  loop()
+// ═══════════════════════════════════════════════════════════════════
 void loop() {
-  handleSerialCommand(); // manual component test console (Serial.readStringUntil)
+  handleSerialCommand();
 
-  // Re-provisioning: stop the plant before erasing credentials + rebooting.
-  // This is an explicit physical action (button held), so it overrides manual.
+  // WiFi reset button
   if (wifi.resetRequested(WIFI_RESET_HOLD_MS)) {
-    Serial.println("[wifi] reset button held - outputs OFF, then re-provisioning");
+    Serial.println("[wifi] reset button held - outputs OFF, re-provisioning");
     pumpsOn = false;
     if (getCtrlMode() == "manual") {
       sendCompressorCmd(false);
@@ -1292,14 +1169,11 @@ void loop() {
     wifi.restart();
   }
 
-  // Retry the saved network once a minute while offline. This never blocks and
-  // never reboots the board.
+  // Retry WiFi while offline
   wifi.reconnectIfLost(WIFI_RETRY_MS);
 
   const bool wifiUp = wifi.connected();
   if (!wifiUp) {
-    // No link: the weather feed is unusable and the radio must sit on the
-    // peers' channel so local control keeps working.
     if (weatherGet().valid) {
       weatherClear();
       Serial.println("[weather] WiFi lost - sensor-only control");
@@ -1313,20 +1187,26 @@ void loop() {
     Serial.printf("[wifi] connected: \"%s\" | ip=%s | ap_ch=%u\n",
                   WiFi.SSID().c_str(), wifi.localIP().c_str(),
                   (unsigned)WiFi.channel());
-    if (WiFi.channel() != ESP_NOW_CHANNEL) {
-      Serial.printf("[espnow] CHANNEL MISMATCH: AP on ch%u, peers pinned to ch%u - "
-                    "every ESP-NOW send will FAIL. Set the router to channel %u.\n",
-                    (unsigned)WiFi.channel(), (unsigned)ESP_NOW_CHANNEL,
-                    (unsigned)ESP_NOW_CHANNEL);
-    } else {
-      Serial.printf("[espnow] channel %u matches ESP_NOW_CHANNEL\n",
-                    (unsigned)ESP_NOW_CHANNEL);
-    }
-    lastWeatherMs = 0;      // refresh weather as soon as the link is back
+    lastWeatherMs = 0;
     wxRequestDue  = true;
   }
   wifiWasConnected = wifiUp;
 
+  // SNTP is deliberately NOT started on this board. This build enables
+  // CONFIG_LWIP_TCPIP_CORE_LOCKING, and the SNTP client's UDP socket is
+  // driven through the lwIP DNS "backup server" path the moment Firebase
+  // does its TLS/DNS reconnect on the Wi-Fi down->up transition:
+  //   dns_recv -> sntp_try_next_server -> sntp_request -> udp_remove
+  // which runs udp_new_ip_type WITHOUT the TCPIP core lock and aborts the
+  // board with:
+  //   assert failed: udp_new_ip_type (Required to lock TCPIP core
+  //   functionality!)
+  // (Verified by symbolizing the crash backtrace against the build ELF.)
+  // nowUnix() below already falls back to millis()/1000 when the clock has
+  // never been set, so telemetry 'ts' remains a valid (boot-relative)
+  // number and nothing here crashes.
+
+  // Sensor acquisition
   requestCeilingTemps();
   delay(750);
 
@@ -1336,6 +1216,7 @@ void loop() {
   inputs.returnTempC  = pipeTemps[IDX_RETURN];
   inputs.coldestPipeC = ClimateControl::coldestValidC(pipeTemps, TEMP_COUNT);
 
+  // ESP-NOW message processing
   EspNowRxPacket pkt;
   while (espNowQueue && xQueueReceive(espNowQueue, &pkt, 0) == pdTRUE) {
     IncomingMessage msg;
@@ -1344,38 +1225,32 @@ void loop() {
     }
   }
 
-  // Weather is only trusted while the link is up and the reading is fresh.
-  // On Wi-Fi loss it is dropped immediately; if only the API fails, the last
-  // good reading is used until WEATHER_STALE_S.
+  // Weather freshness check
   SharedWeather wx = weatherGet();
   const bool wxFresh = wx.valid && wifiUp &&
                        (millis() - wx.updatedMs < WEATHER_STALE_S * 1000UL);
   if (wx.valid && !wxFresh) {
     weatherClear();
     wx = weatherGet();
-    Serial.println("[weather] stale - sensor-only control");
   }
 
   inputs.weatherValid     = wxFresh;
   inputs.outdoorTempC     = wxFresh ? wx.tempC : -100.0f;
   inputs.outdoorDewPointC = wxFresh ? wx.dewPointC : -100.0f;
 
+  // Weather polling (on cloud task)
   if (weather.hasKey() && wifiUp &&
       (lastWeatherMs == 0 || millis() - lastWeatherMs >= WEATHER_POLL_S * 1000UL)) {
     lastWeatherMs = millis();
-    wxRequestDue = true;  // HTTPS fetch runs on the cloud task (big stack)
+    wxRequestDue = true;
   }
 
+  // Control decision
   const String mode = getCtrlMode();
   ControlDecision d = ClimateControl::decidePumps(inputs, params, pumpsOn);
 
-  // Only auto-control the outputs when in auto mode (or no mode set yet).
   if (mode != "manual") {
     if (chillerWaterFault) {
-      // The chiller has latched its own sensor fail-safe and refuses "on", so
-      // mirror it: drop the auto demand once instead of retrying every cycle
-      // (which made the dashboard alternate pumps on/off while the relays
-      // stayed off).
       if (pumpsOn || autoSyncPending) {
         pumpsOn = false;
         autoSyncPending = false;
@@ -1383,16 +1258,17 @@ void loop() {
         sendPumpCmd(false);
       }
     } else if (autoSyncPending || d.pumpsOn != pumpsOn) {
+      // PUSH event when state changes
+      if (autoSyncPending || d.pumpsOn != pumpsOn) {
+        pushEvent("state_change", d.pumpsOn ? "cooling_activated" : "cooling_deactivated");
+      }
       pumpsOn = d.pumpsOn;
       autoSyncPending = false;
       pumpCmdPending = false;
       sendPumpCmd(pumpsOn);
     }
 
-    // Send the first command after boot, then re-send the current state every
-    // minute. `set_pumps` is idempotent on the chiller; this recovers a command
-    // lost during a Wi-Fi scan or a chiller reboot. The mode is re-asserted too
-    // so a peer that missed the auto transition cannot keep ignoring set_pumps.
+    // Re-send current state periodically
     if (pumpCmdPending) {
       pumpCmdPending = false;
       sendChillerModeCmd();
@@ -1404,7 +1280,6 @@ void loop() {
       sendPumpCmd(pumpsOn);
     }
   } else if (manualCmdPending) {
-    // Immediately assert the manual outputs after an app command / mode change.
     manualCmdPending = false;
     if (manualOutputsKnown) {
       sendCompressorCmd(manualCompressorOn);
@@ -1412,9 +1287,6 @@ void loop() {
     }
     if (manualDhKnown) sendDehumidifierCmd(manualDehumidifierOn);
   } else {
-    // Keep the manual outputs alive even if one ESP-NOW frame was lost. The
-    // mode is re-asserted so a peer that rebooted mid-session cannot fall back
-    // to its own automatic loop.
     const bool chillerDue = manualOutputsKnown &&
         millis() - lastPumpCmdMs >= PUMP_CMD_RESEND_S * 1000UL;
     const bool dhDue = manualDhKnown &&
@@ -1430,6 +1302,7 @@ void loop() {
     }
   }
 
+  // Control source diagnostics
   static int lastControlSource = -1;
   const int controlSource = !d.dewPointKnown ? 2 : (d.sensorOnly ? 0 : 1);
   if (controlSource != lastControlSource) {
@@ -1440,29 +1313,29 @@ void loop() {
                                                            : "weather+sensors"),
                   wifiUp ? "up" : "down",
                   cloudOnlineFlag ? "ready" : "offline");
-    if (controlSource == 2) {
-      Serial.println("[control] no indoor dew point - pumps held OFF (fail-safe)");
-    }
   }
 
+  // Telemetry publish (SET operations - every TELEMETRY_S seconds)
   if (millis() - lastPublishMs >= TELEMETRY_S * 1000UL) {
     lastPublishMs = millis();
 
-    // Skip cloud work while offline; fresh telemetry follows on reconnection.
     if (cloudOnlineFlag) {
+      // Build the telemetry JSON
       JsonDocument tel;
       JsonArray temps = tel["temps_c"].to<JsonArray>();
       for (uint8_t i = 0; i < TEMP_COUNT; i++) temps.add(pipeTemps[i]);
-      tel["supply_c"]       = inputs.supplyTempC;
-      tel["return_c"]       = inputs.returnTempC;
-      tel["coldest_pipe_c"] = inputs.coldestPipeC;
-      tel["delta_t_c"] = (inputs.returnTempC > kTempValidLoC && inputs.returnTempC < kTempValidHiC &&
-                          inputs.supplyTempC > kTempValidLoC && inputs.supplyTempC < kTempValidHiC)
-                              ? inputs.returnTempC - inputs.supplyTempC : 0.0f;
-      tel["outdoor_temp_c"]       = inputs.outdoorTempC;
-      tel["outdoor_dewpoint_c"]   = inputs.outdoorDewPointC;
+      tel["supply_c"]         = inputs.supplyTempC;
+      tel["return_c"]         = inputs.returnTempC;
+      tel["coldest_pipe_c"]   = inputs.coldestPipeC;
+      tel["delta_t_c"] = (inputs.returnTempC > kTempValidLoC &&
+                          inputs.returnTempC < kTempValidHiC &&
+                          inputs.supplyTempC > kTempValidLoC &&
+                          inputs.supplyTempC < kTempValidHiC)
+                          ? inputs.returnTempC - inputs.supplyTempC : 0.0f;
+      tel["outdoor_temp_c"]      = inputs.outdoorTempC;
+      tel["outdoor_dewpoint_c"]  = inputs.outdoorDewPointC;
       tel["outdoor_humidity_pct"] = wxFresh ? wx.humidityPct : -100.0f;
-      tel["weather_valid"]        = wxFresh;
+      tel["weather_valid"]       = wxFresh;
       tel["control_source"] = !d.dewPointKnown ? "failsafe"
                             : (d.sensorOnly ? "sensors_only" : "weather+sensors");
       tel["dew_point_c"]    = d.refDewPointC;
@@ -1478,27 +1351,48 @@ void loop() {
       tel["ts"]             = nowUnix();
       char json[512];
       serializeJson(tel, json, sizeof(json));
+
+      // SET: telemetry latest
       enqueueCloudWrite(
         String(RadiantFirebaseConfig::getTelemetryBasePath()) + "/monitor/latest",
         json);
 
-      // Heartbeat and device-registry entries carry the same payload - build it
-      // once and let the cloud task write both paths in one batch.
+      // SET: heartbeat
       JsonDocument hb;
       hb["online"]    = true;
-      hb["firmware"]  = "0.1.0";
+      hb["firmware"]  = "1.0.0-firebaseclient";
       hb["channel"]   = WiFi.channel();
       hb["device_id"] = SYSTEM_ID;
       hb["ts"]        = nowUnix();
       char hbJson[256];
       serializeJson(hb, hbJson, sizeof(hbJson));
       enqueueCloudWrite(RadiantFirebaseConfig::getHeartbeatPath(), hbJson);
-      // Merge, never replace: this node also contains the app-written
-      // `control` child (mode/compressor/outgoing_pump). PUT-ing the heartbeat
-      // here deleted `control` every cycle and reverted manual mode to auto.
+
+      // UPDATE (merge): device registry (must not overwrite app-written control)
       enqueueCloudWrite(
         String(RadiantFirebaseConfig::getDevicesBasePath()) + "/" + SYSTEM_ID,
         hbJson, /*merge=*/true);
+
+      // PUSH: historical record (every TELEMETRY_S)
+      if (millis() - lastHistoryPushMs >= TELEMETRY_S * 1000UL) {
+        lastHistoryPushMs = millis();
+        JsonDocument hist;
+        hist["supply_c"]     = inputs.supplyTempC;
+        hist["return_c"]     = inputs.returnTempC;
+        hist["coldest_pipe_c"] = inputs.coldestPipeC;
+        hist["water_c"]      = inputs.waterTempC;
+        hist["indoor_c"]     = inputs.indoorTempC;
+        hist["indoor_rh"]    = inputs.indoorHumidityPct;
+        hist["outdoor_c"]    = inputs.outdoorTempC;
+        hist["pumps"]        = pumpsOn ? "on" : "off";
+        hist["mode"]         = mode.length() > 0 ? mode : "auto";
+        hist["ts"]           = nowUnix();
+        char histJson[256];
+        serializeJson(hist, histJson, sizeof(histJson));
+        // PUSH to telemetry_history (Firebase generates the key)
+        String pushedKey;
+        cloud.pushJson(RadiantFirebaseConfig::getTelemetryHistoryPath(), histJson, pushedKey);
+      }
     }
   }
 
