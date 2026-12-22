@@ -120,6 +120,7 @@ void FirebaseManager::begin() {
     // Configure SSL clients for insecure TLS (self-signed certs OK)
     ssl_client.setInsecure();
     stream_ssl_client.setInsecure();
+    control_stream_ssl_client.setInsecure();
 
     // Initialize the app with user auth (async, non-blocking)
     Serial.println("[firebase] Initializing app...");
@@ -150,10 +151,11 @@ bool FirebaseManager::isWiFiConnected() {
     return WiFi.status() == WL_CONNECTED;
 }
 
-// ── Accessors ──────────────────────────────────────────────────────
+// ── Accessors ─────────────────────────────────────────────────────────
 RealtimeDatabase& FirebaseManager::getDatabase()     { return Database; }
 AsyncClientClass& FirebaseManager::getClient()       { return aClient; }
 AsyncClientClass& FirebaseManager::getStreamClient()  { return streamClient; }
+AsyncClientClass& FirebaseManager::getControlStreamClient() { return controlStreamClient; }
 
 // ── initializeStreams() ────────────────────────────────────────────
 void FirebaseManager::initializeStreams() {
@@ -168,15 +170,17 @@ void FirebaseManager::initializeStreams() {
                  true /* SSE mode */,
                  "configStreamTask");
 
-    // Open control stream (SSE mode)
-    Database.get(streamClient,
+    // Open control stream (SSE mode) on its OWN async client.
+    // FirebaseClient only allows ONE SSE stream per client, so sharing
+    // streamClient with the config stream would silently cancel this one.
+    Database.get(controlStreamClient,
                  RadiantFirebaseConfig::getControlPath(),
                  controlStreamCallback,
                  true /* SSE mode */,
                  "controlStreamTask");
 
     _streamsInitialized = true;
-    Serial.println("[firebase] SSE streams initialized");
+    Serial.println("[firebase] SSE streams initialized (config + control)");
 }
 
 // ── Stream handler registration ────────────────────────────────────

@@ -51,6 +51,11 @@ public:
     // Get dedicated async client for streaming (SSE)
     AsyncClientClass& getStreamClient();
 
+    // Get dedicated async client for the control SSE stream.
+    // The library allows only ONE SSE stream per async client, so the control
+    // stream needs its own client (separate from the config stream).
+    AsyncClientClass& getControlStreamClient();
+
     // Initialize SSE streams (config + control paths)
     void initializeStreams();
 
@@ -65,10 +70,15 @@ private:
     // SSL clients (WiFiClientSecure for ESP32)
     SSLClientType ssl_client;
     SSLClientType stream_ssl_client;
+    SSLClientType control_stream_ssl_client;
 
     // Dedicated async clients (bound to SSL clients in constructor init list)
     AsyncClientClass aClient;
     AsyncClientClass streamClient;
+    // Separate client for the control SSE stream - the library's SlotManager
+    // allows only ONE SSE stream per client, so both streams on streamClient
+    // would silently cancel the second (control) open.
+    AsyncClientClass controlStreamClient;
 
     // Authentication
     UserAuth user_auth;

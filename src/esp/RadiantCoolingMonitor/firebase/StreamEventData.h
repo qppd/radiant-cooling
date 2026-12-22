@@ -39,3 +39,14 @@ struct StreamEventData {
 
 // User-provided stream handler signature (replaces old StreamHandler typedef)
 typedef void (*StreamHandler)(const StreamEventData& stream);
+
+// A single (path, value) pair flattened out of one SSE event.
+// The control handler emits one ControlLeaf per changed key so node-level
+// updates (dataPath "/", data = {k1:v1,k2:v2}) and leaf-level writes both
+// work. Declared here (not in the .ino) because the Arduino preprocessor
+// auto-generates prototypes at the top of the generated .cpp and they must
+// be able to name this type.
+struct ControlLeaf {
+  String path;
+  String value;
+};

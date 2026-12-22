@@ -675,13 +675,72 @@ void onConfigStream(const StreamEventData& stream) {
 
 // ── Control stream callback ───────────────────────────────────────────
 // Handles: pumps, compressor, outgoing_pump, dehumidifier, mode, setpoints
-void onControlStream(const StreamEventData& stream) {
-  Serial.printf("[control] %s -> %s\n", stream.dataPath.c_str(), stream.value.c_str());
+//
+// IMPORTANT: app-side control writes use DatabaseReference.update() on the
+// control node, which the RTDB SSE stream delivers as ONE event with
+//   dataPath = "/" (or "/<child>" for leaf writes)
+//   data     = {"compressor":"off","mode":"manual",...}   (JSON object)
+// The old code matched stream.get("compressor") against the dataPath, which
+// is never true for node-level writes, so app toggles were silently ignored.
+// Each event is now flattened to per-leaf (path, value) pairs and each leaf
+// is processed in turn, so node-level, multi-key and leaf-level writes all
+// work identically.
+// (struct ControlLeaf is declared in StreamEventData.h)
 
+// Flatten one SSE event into per-leaf (path, value) pairs.
+// - Scalar data: a single leaf at (dataPath, value)
+// - JSON object: one leaf per top-level key at (dataPath + "/" + key, value)
+//   (recurses one level to also handle nested objects like "params")
+static void flattenControlEvent(const String& rawPath,
+                                const String& rawValue,
+                                ControlLeaf* out,
+                                int maxLeaves,
+                                int& count) {
+  String p = rawPath;
+  p.trim();
+  p.replace("\"", "");
+  if (p.startsWith("/")) p = p.substring(1);  // "control/params" / "" (root)
+
+  String d = rawValue;
+  d.trim();
+  if (d.length() < 2 || !(d.startsWith("{") && d.endsWith("}"))) {
+    if (count < maxLeaves) {
+      out[count].path  = p;
+      out[count].value = d;
+      count++;
+    }
+    return;
+  }
+
+  JsonDocument doc;
+  if (deserializeJson(doc, d) != DeserializationError::Ok) return;
+  if (!doc.is<JsonObject>()) return;
+
+  JsonObject obj = doc.as<JsonObject>();
+  for (JsonPair kv : obj) {
+    if (count >= maxLeaves) return;
+    String keyStr = String(kv.key().c_str());
+    JsonVariant v = kv.value();
+    String base = p.length() ? p + "/" : String();
+    base += keyStr;
+    if (v.is<JsonObject>()) {
+      // Nested object (not used by the control node, but handle it).
+      String s;
+      serializeJson(v, s);
+      flattenControlEvent(base, s, out, maxLeaves, count);
+    } else {
+      out[count].path = base;
+      out[count].value = v.as<String>();
+      count++;
+    }
+  }
+}
+
+static void processControlLeaf(const ControlLeaf& leaf) {
   // Combined pumps command
-  if (stream.get("pumps")) {
+  if (leaf.path == "pumps") {
     bool ok = false;
-    const bool on = parseSwitchValue(stream.value, ok);
+    const bool on = parseSwitchValue(leaf.value, ok);
     if (ok) {
       manualCompressorOn = on;
       manualOutgoingPumpOn = on;
@@ -697,11 +756,10 @@ void onControlStream(const StreamEventData& stream) {
       }
     }
   }
-
   // Compressor (SSR1)
-  if (stream.get("compressor")) {
+  else if (leaf.path == "compressor") {
     bool ok = false;
-    const bool on = parseSwitchValue(stream.value, ok);
+    const bool on = parseSwitchValue(leaf.value, ok);
     if (ok) {
       manualCompressorOn = on;
       manualOutputsKnown = true;
@@ -712,11 +770,10 @@ void onControlStream(const StreamEventData& stream) {
       if (getCtrlMode() == "manual") sendCompressorCmd(on);
     }
   }
-
   // Outgoing pump (SSR2)
-  if (stream.get("outgoing_pump")) {
+  else if (leaf.path == "outgoing_pump") {
     bool ok = false;
-    const bool on = parseSwitchValue(stream.value, ok);
+    const bool on = parseSwitchValue(leaf.value, ok);
     if (ok) {
       manualOutgoingPumpOn = on;
       manualOutputsKnown = true;
@@ -727,11 +784,10 @@ void onControlStream(const StreamEventData& stream) {
       if (getCtrlMode() == "manual") sendOutgoingPumpCmd(on);
     }
   }
-
   // Dehumidifier (DH peer)
-  if (stream.get("dehumidifier")) {
+  else if (leaf.path == "dehumidifier") {
     bool ok = false;
-    const bool on = parseSwitchValue(stream.value, ok);
+    const bool on = parseSwitchValue(leaf.value, ok);
     if (ok) {
       manualDehumidifierOn = on;
       manualDhKnown = true;
@@ -742,17 +798,17 @@ void onControlStream(const StreamEventData& stream) {
       if (getCtrlMode() == "manual") sendDehumidifierCmd(on);
     }
   }
-
   // Mode change
-  if (stream.get("mode")) {
-    String newMode = stream.value;
+  else if (leaf.path == "mode") {
+    String newMode = leaf.value;
     newMode.replace("\"", "");
     newMode.trim();
     newMode.toLowerCase();
 
     String currentMode = getCtrlMode();
     if (newMode != "auto" && newMode != "manual") {
-      Serial.printf("[control] Ignoring invalid mode value '%s'\n", newMode.c_str());
+      Serial.printf("[control] Ignoring invalid mode value '%s'\n",
+                    newMode.c_str());
     } else if (newMode != currentMode) {
       Serial.printf("[control] Mode changed: '%s' -> '%s'\n",
                     currentMode.c_str(), newMode.c_str());
@@ -778,38 +834,68 @@ void onControlStream(const StreamEventData& stream) {
       persistControl();
     }
   }
-
   // Comfort setpoint
-  if (stream.get("comfort_setpoint_c")) {
-    float val = stream.value.toFloat();
+  else if (leaf.path == "comfort_setpoint_c") {
+    float val = leaf.value.toFloat();
     if (val > 0 && val != lastCtrlSetpoint) {
       lastCtrlSetpoint = val;
       params.comfortSetpointC = val;
     }
   }
-
   // Dewpoint margin
-  if (stream.get("dewpoint_margin_c")) {
-    float val = stream.value.toFloat();
+  else if (leaf.path == "dewpoint_margin_c") {
+    float val = leaf.value.toFloat();
     if (val > 0) params.dewPointMarginC = val;
   }
-
   // Weather cool temp
-  if (stream.get("weather_cool_temp_c")) {
-    float val = stream.value.toFloat();
+  else if (leaf.path == "weather_cool_temp_c") {
+    float val = leaf.value.toFloat();
     if (val > 0) params.weatherCoolTempC = val;
   }
-  settings.saveParams(params);
+}
 
-  // Dehumidifier setpoints (forwarded to DH)
-  bool dhChanged = false;
-  if (stream.get("dh/humidity_setpoint_pct")) {
-    float v = stream.value.toFloat();
-    if (v > 0.0f && v <= 100.0f) { dhConfig.humiditySetpointPct = v; dhChanged = true; }
+void onControlStream(const StreamEventData& stream) {
+  Serial.printf("[control] %s -> %s\n", stream.dataPath.c_str(),
+                stream.value.c_str());
+
+  // Flatten the event into per-leaf pairs and process each leaf.
+  // A single event can carry several leaves (multi-key update), which is
+  // why we must NOT call the original handler per-leaf - the original
+  // handler was path-scoped to a single key.
+  const int MAX_LEAVES = 8;
+  ControlLeaf leaves[MAX_LEAVES];
+  int n = 0;
+  flattenControlEvent(stream.dataPath, stream.value, leaves, MAX_LEAVES, n);
+
+  // Nothing recognizable in this event (e.g. initial "put" of a sub-object
+  // we do not model, or an empty node). Still save params if any leaf touched
+  // them - but only if a known leaf was seen.
+  bool touchedParams = false;
+  for (int i = 0; i < n; i++) {
+    const String& p = leaves[i].path;
+    if (p == "comfort_setpoint_c" || p == "dewpoint_margin_c" ||
+        p == "weather_cool_temp_c") {
+      touchedParams = true;
+      break;
+    }
   }
-  if (stream.get("dh/humidity_deadband_pct")) {
-    float v = stream.value.toFloat();
-    if (v >= 0.0f && v <= 30.0f) { dhConfig.humidityDeadbandPct = v; dhChanged = true; }
+
+  for (int i = 0; i < n; i++) {
+    processControlLeaf(leaves[i]);
+  }
+
+  if (touchedParams) settings.saveParams(params);
+
+  // Dehumidifier setpoints (forwarded to DH) - also flattened
+  bool dhChanged = false;
+  for (int i = 0; i < n; i++) {
+    if (leaves[i].path == "humidity_setpoint_pct") {
+      float v = leaves[i].value.toFloat();
+      if (v > 0.0f && v <= 100.0f) { dhConfig.humiditySetpointPct = v; dhChanged = true; }
+    } else if (leaves[i].path == "humidity_deadband_pct") {
+      float v = leaves[i].value.toFloat();
+      if (v >= 0.0f && v <= 30.0f) { dhConfig.humidityDeadbandPct = v; dhChanged = true; }
+    }
   }
   if (dhChanged) {
     dhConfigDirty = true;
