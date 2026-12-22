@@ -1,77 +1,42 @@
 #pragma once
 #include <Arduino.h>
-#include <WiFi.h>
-#include <Firebase_ESP_Client.h>
-#include "firebase_credentials.h"
-#include "FirebaseConfig.h"
+#include "FirebaseManager.h"
 
-// Forward declaration
-class FirebaseSync;
-
-// Global instance pointer for callback access
-extern FirebaseSync* globalFirebaseSync;
-
-// User-provided stream handler signature
-typedef void (*StreamHandler)(MultiPathStream stream);
+// Callback for async database operations
+typedef void (*DbResultCallback)(AsyncResult& result);
 
 class FirebaseSync {
 public:
+    // Default constructor - initializes with the global FirebaseManager
     FirebaseSync();
 
-    void begin();
-    void loop();
-    bool isReady();
-
-    // Data operations
+    // SET operations (replace node)
+    // Use for current state, telemetry, heartbeat
     bool setJson(const String& path, const String& json);
+    void setJsonAsync(const String& path, const String& json, DbResultCallback cb);
+
+    // UPDATE operations (merge node)
+    // Use for device registry entries that contain app-written children
     bool updateJson(const String& path, const String& json);
+    void updateJsonAsync(const String& path, const String& json, DbResultCallback cb);
+
+    // PUSH operations (append to auto-generated keys)
+    // Use for historical records, event logs, alerts
+    bool pushJson(const String& path, const String& json, String& pushedKey);
+    void pushJsonAsync(const String& path, const String& json, DbResultCallback cb);
+
+    // REMOVE operations
     bool removeNode(const String& path);
 
-    // One-shot read of a scalar node (used to pull the WeatherAPI key without
-    // depending on the config stream being up).
+    // One-shot scalar read
     bool readString(const String& path, String& out);
 
-    // Register stream handlers (called from .ino)
-    void setConfigStreamHandler(StreamHandler handler);
-    void setControlStreamHandler(StreamHandler handler);
+    // Access the FirebaseManager
+    FirebaseManager& getManager() { return _manager; }
 
-    // Public Firebase objects for callbacks
-    FirebaseData fbdo;
-    FirebaseData configStream;
-    FirebaseData controlStream;
+    // Check if Firebase is ready (WiFi connected + app authenticated)
+    bool isReady() { return _manager.isReady(); }
 
 private:
-    FirebaseAuth auth;
-    FirebaseConfig config;
-
-    // setMultiPathStreamCallback() may only be called ONCE per FirebaseData.
-    // On ESP32 it starts a dedicated FreeRTOS task and its handle is stored in a
-    // single global slot, so calling it again (which the old re-subscribe path
-    // did every few seconds) leaks another 8 KB task until the heap is gone.
-    bool configCallbackRegistered;
-    bool controlCallbackRegistered;
-
-    // Stream health watchdog. The library reconnects a dropped RTDB stream on
-    // its own, so these only force a fresh beginMultiPathStream() once a stream
-    // has stayed down across several checks.
-    unsigned long lastStreamCheckMs;
-    uint8_t configFailChecks;
-    uint8_t controlFailChecks;
-
-    // User-provided handlers
-    StreamHandler configHandler;
-    StreamHandler controlHandler;
-
-    // Internal methods
-    void initializeStreams();
-    void initializeConfigStream();
-    void initializeControlStream();
-    void handleStreams();
-    void printNetworkDiagnostics();
-
-    // Static callbacks for Firebase library
-    static void configStreamCallback(MultiPathStream stream);
-    static void configStreamTimeoutCallback(bool timeout);
-    static void controlStreamCallback(MultiPathStream stream);
-    static void controlStreamTimeoutCallback(bool timeout);
+    FirebaseManager& _manager;
 };

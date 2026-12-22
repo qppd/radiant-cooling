@@ -5,7 +5,7 @@
         "$device": {
           "$node": {
             ".read": "auth != null",
-            ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'",
+            ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'",
             ".validate": "newData.hasChildren(['ts']) && newData.child('ts').isNumber()"
           }
         }
@@ -13,31 +13,31 @@
       "telemetry_history": {
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
         }
       },
       "events": {
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
         }
       },
       "alerts": {
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
         }
       },
       "diagnostics": {
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
         }
       },
       "state": {
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'",
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'",
           ".validate": "(!newData.hasChildren(['pump1']) || newData.child('pump1').val() == 'on' || newData.child('pump1').val() == 'off') && (!newData.hasChildren(['pump2']) || newData.child('pump2').val() == 'on' || newData.child('pump2').val() == 'off') && (!newData.hasChildren(['dehumidifier']) || newData.child('dehumidifier').val() == 'on' || newData.child('dehumidifier').val() == 'off')"
         }
       },
@@ -50,7 +50,7 @@
           }
         },
         "weather_key": {
-          ".read": "auth != null && auth.token.email == 'sajedhm@gmail.com'",
+          ".read": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'",
           ".write": "auth != null",
           ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 64"
         },
@@ -62,14 +62,14 @@
       "heartbeat": {
         "$node": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'"
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'"
         }
       },
       "devices": {
         ".read": "auth != null",
         "$device": {
           ".read": "auth != null",
-          ".write": "auth != null && auth.token.email == 'sajedhm@gmail.com'",
+          ".write": "auth != null && auth.token.email == 'quezon.province.pd@gmail.com'",
           "control": {
             ".write": "auth != null",
             ".validate": "(!newData.hasChildren(['mode']) || newData.child('mode').val() == 'auto' || newData.child('mode').val() == 'manual') && (!newData.hasChildren(['compressor']) || newData.child('compressor').val() == 'on' || newData.child('compressor').val() == 'off') && (!newData.hasChildren(['outgoing_pump']) || newData.child('outgoing_pump').val() == 'on' || newData.child('outgoing_pump').val() == 'off') && (!newData.hasChildren(['pumps']) || newData.child('pumps').val() == 'on' || newData.child('pumps').val() == 'off')"
