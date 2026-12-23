@@ -9,7 +9,8 @@ FirebaseManager* getFirebaseManager() {
 
 // Minimum spacing between stream health checks.
 static const unsigned long kStreamCheckMs = 10000;
-static const uint8_t kStreamFailThreshold = 2;
+// Warn when no stream event (including keep-alive) arrives for this long.
+static const unsigned long kStreamStaleMs = 45000;
 
 // Auth debug callback
 static void auth_debug_print(AsyncResult& aResult) {
@@ -69,6 +70,8 @@ void FirebaseManager::controlStreamCallback(AsyncResult& aResult) {
     if (!_gFirebaseManager || !_gFirebaseManager->_controlHandler) return;
 
     if (!aResult.isResult()) return;
+
+    _gFirebaseManager->_controlLastEventMs = millis();
 
     if (aResult.available()) {
         auto& stream = aResult.to<RealtimeDatabaseResult>();
@@ -139,6 +142,7 @@ void FirebaseManager::begin() {
 
     // Set SSE event filters - allow all stream events
     streamClient.setSSEFilters("get,put,patch,keep-alive,cancel,auth_revoked");
+    controlStreamClient.setSSEFilters("get,put,patch,keep-alive,cancel,auth_revoked");
 
     _initialized = true;
 }
@@ -168,26 +172,22 @@ AsyncClientClass& FirebaseManager::getControlStreamClient() { return controlStre
 void FirebaseManager::initializeStreams() {
     if (_streamsInitialized) return;
 
-    Serial.println("[firebase] Initializing SSE streams...");
+    Serial.println("[firebase] Initializing SSE stream...");
 
-    // Open config stream (SSE mode)
-    Database.get(streamClient,
-                 RadiantFirebaseConfig::getConfigPath(),
-                 configStreamCallback,
-                 true /* SSE mode */,
-                 "configStreamTask");
-
-    // Open control stream (SSE mode) on its OWN async client.
-    // FirebaseClient only allows ONE SSE stream per client, so sharing
-    // streamClient with the config stream would silently cancel this one.
+    // Keep ONLY ONE SSE stream open (control). Each SSE stream holds a TLS
+    // session (~40 KB heap), and every request opens another one. A second
+    // stream plus a request exhausted the heap and aborted the board
+    // (std::bad_alloc in SlotManager::addSlot). Config is polled over REST
+    // by the cloud task instead (see serviceConfig in the .ino).
     Database.get(controlStreamClient,
                  RadiantFirebaseConfig::getControlPath(),
                  controlStreamCallback,
                  true /* SSE mode */,
                  "controlStreamTask");
 
+    _controlLastEventMs = millis();
     _streamsInitialized = true;
-    Serial.println("[firebase] SSE streams initialized (config + control)");
+    Serial.println("[firebase] SSE stream initialized (control)");
 }
 
 // ── Stream handler registration ────────────────────────────────────
@@ -207,15 +207,11 @@ void FirebaseManager::checkStreamHealth() {
     if (now - _lastStreamCheckMs < kStreamCheckMs) return;
     _lastStreamCheckMs = now;
 
-    // The library handles reconnection internally.
-    // Log a warning if a stream has been down for multiple checks.
-    if (++_configFailChecks >= kStreamFailThreshold) {
-        _configFailChecks = 0;
-        Serial.println("[firebase] config stream may be down - library will reconnect");
-    }
-    if (++_controlFailChecks >= kStreamFailThreshold) {
-        _controlFailChecks = 0;
-        Serial.println("[firebase] control stream may be down - library will reconnect");
+    // The library handles reconnection internally. Warn only when no event
+    // (not even keep-alive) arrived for a while.
+    if (_controlLastEventMs != 0 && now - _controlLastEventMs > kStreamStaleMs) {
+        _controlLastEventMs = now;  // do not repeat every check
+        Serial.println("[firebase] control stream inactive - library will reconnect");
     }
 }
 

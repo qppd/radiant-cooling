@@ -7,10 +7,25 @@
 
 FirebaseSync::FirebaseSync() : _manager(*getFirebaseManager()) {}
 
+// A blocking request opens a TLS connection next to the SSE stream. Each TLS
+// session needs about 40 KB of heap; when headroom is too small FirebaseClient
+// fails to allocate a request slot (std::bad_alloc) and aborts the board.
+static const size_t kMinFreeHeapForRequest = 52000;
+static bool hasHeapForRequest() {
+    const size_t freeHeap = ESP.getFreeHeap();
+    if (freeHeap < kMinFreeHeapForRequest) {
+        Serial.printf("[fb] low heap (%u bytes) - request skipped\n",
+                      (unsigned)freeHeap);
+        return false;
+    }
+    return true;
+}
+
 // ── SET (replace node) ──────────────────────────────────────────────
 
 bool FirebaseSync::setJson(const String& path, const String& json) {
     if (!_manager.isReady()) return false;
+    if (!hasHeapForRequest()) return false;
 
     // object_t accepts a raw JSON string directly
     object_t payload(json.c_str());
@@ -39,6 +54,7 @@ void FirebaseSync::setJsonAsync(const String& path, const String& json, DbResult
 
 bool FirebaseSync::updateJson(const String& path, const String& json) {
     if (!_manager.isReady()) return false;
+    if (!hasHeapForRequest()) return false;
 
     object_t payload(json.c_str());
 
@@ -65,6 +81,8 @@ void FirebaseSync::updateJsonAsync(const String& path, const String& json, DbRes
 
 bool FirebaseSync::pushJson(const String& path, const String& json, String& pushedKey) {
     if (!_manager.isReady()) return false;
+    pushedKey = "";
+    if (!hasHeapForRequest()) return false;
 
     object_t payload(json.c_str());
 
@@ -95,6 +113,7 @@ void FirebaseSync::pushJsonAsync(const String& path, const String& json, DbResul
 
 bool FirebaseSync::removeNode(const String& path) {
     if (!_manager.isReady()) return false;
+    if (!hasHeapForRequest()) return false;
 
     bool ok = _manager.getDatabase().remove(_manager.getClient(), path);
     if (!ok) {
@@ -109,6 +128,7 @@ bool FirebaseSync::removeNode(const String& path) {
 
 bool FirebaseSync::readString(const String& path, String& out) {
     if (!_manager.isReady()) return false;
+    if (!hasHeapForRequest()) return false;
 
     // Sync GET - returns the value as a string
     String value = _manager.getDatabase().get<String>(_manager.getClient(), path);

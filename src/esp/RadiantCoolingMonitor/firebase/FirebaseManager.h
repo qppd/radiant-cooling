@@ -79,8 +79,7 @@ private:
 
     // Stream health watchdog
     unsigned long _lastStreamCheckMs = 0;
-    uint8_t _configFailChecks = 0;
-    uint8_t _controlFailChecks = 0;
+    unsigned long _controlLastEventMs = 0;
 
     // User stream handlers
     StreamHandler _configHandler;

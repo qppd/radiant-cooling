@@ -215,27 +215,95 @@ void enqueueCloudWrite(const String& path, const String& json,
 volatile bool wxRequestDue = false;
 unsigned long lastKeyRefreshMs = 0;
 
-// ── Weather key service ────────────────────────────────────────────────
-void serviceWeatherKey(bool force) {
+// ── Config poll (REST) ─────────────────────────────────────────────────
+// Only the control SSE stream is kept open: every TLS session needs ~40 KB
+// of heap, and two streams plus a request aborted the board. The config node
+// (control params, weather key, DH config) is polled over REST instead.
+static unsigned long lastConfigPollMs = 0;
+
+void serviceConfig(bool force) {
   if (!cloud.isReady()) return;
 
-  const bool haveKey = weather.hasKey();
-  const uint32_t intervalMs = (haveKey ? WEATHER_KEY_REFRESH_S : WEATHER_KEY_RETRY_S) * 1000UL;
-  if (!force && millis() - lastKeyRefreshMs < intervalMs) return;
-  lastKeyRefreshMs = millis();
+  const unsigned long now = millis();
+  if (!force && lastConfigPollMs != 0 &&
+      now - lastConfigPollMs < CONFIG_POLL_MS) return;
+  lastConfigPollMs = now;
 
-  String key;
-  if (!cloud.readString(RadiantFirebaseConfig::getConfigWeatherKeyPath(), key)) {
-    if (!haveKey) {
-      Serial.println("[weather] no WeatherAPI key yet - check radiant/config/weather_key");
-    }
+  String raw;
+  if (!cloud.readString(RadiantFirebaseConfig::getConfigPath(), raw)) {
     return;
   }
-  if (strcmp(key.c_str(), weather.key()) == 0) return;
 
-  weather.setKey(key.c_str());
-  Serial.printf("[weather] API key %s from Firebase (%u chars)\n",
-                haveKey ? "rotated" : "loaded", (unsigned)key.length());
+  JsonDocument doc;
+  if (deserializeJson(doc, raw) != DeserializationError::Ok) {
+    Serial.println("[config] poll: invalid JSON");
+    return;
+  }
+
+  // Control params
+  bool paramsChanged = false;
+  JsonObjectConst cp = doc["control"]["params"].as<JsonObjectConst>();
+  if (!cp.isNull()) {
+    if (cp.containsKey("comfort_setpoint_c")) {
+      float v = cp["comfort_setpoint_c"] | params.comfortSetpointC;
+      if (v > 0 && v != params.comfortSetpointC) {
+        params.comfortSetpointC = v;
+        paramsChanged = true;
+      }
+    }
+    if (cp.containsKey("dewpoint_margin_c")) {
+      float v = cp["dewpoint_margin_c"] | params.dewPointMarginC;
+      if (v > 0 && v != params.dewPointMarginC) {
+        params.dewPointMarginC = v;
+        paramsChanged = true;
+      }
+    }
+    if (cp.containsKey("weather_cool_temp_c")) {
+      float v = cp["weather_cool_temp_c"] | params.weatherCoolTempC;
+      if (v > 0 && v != params.weatherCoolTempC) {
+        params.weatherCoolTempC = v;
+        paramsChanged = true;
+      }
+    }
+  }
+  if (paramsChanged) {
+    settings.saveParams(params);
+    Serial.printf("[config] params: setpoint=%.1f margin=%.1f weather_cool=%.1f\n",
+                  params.comfortSetpointC, params.dewPointMarginC,
+                  params.weatherCoolTempC);
+  }
+
+  // WeatherAPI key
+  const char* wk = doc["weather_key"] | "";
+  if (wk && wk[0] != '\0' && strcmp(wk, weather.key()) != 0) {
+    const bool hadKey = weather.hasKey();
+    weather.setKey(wk);
+    lastKeyRefreshMs = now;
+    wxRequestDue = true;
+    Serial.printf("[weather] API key %s from Firebase (%u chars)\n",
+                  hadKey ? "rotated" : "loaded", (unsigned)strlen(wk));
+  }
+
+  // Dehumidifier config
+  bool dhChanged = false;
+  JsonObjectConst dh = doc["dh"].as<JsonObjectConst>();
+  if (!dh.isNull()) {
+    float sp = dh["humidity_setpoint_pct"] | dhConfig.humiditySetpointPct;
+    if (sp > 0.0f && sp <= 100.0f && sp != dhConfig.humiditySetpointPct) {
+      dhConfig.humiditySetpointPct = sp;
+      dhChanged = true;
+    }
+    float db = dh["humidity_deadband_pct"] | dhConfig.humidityDeadbandPct;
+    if (db >= 0.0f && db <= 30.0f && db != dhConfig.humidityDeadbandPct) {
+      dhConfig.humidityDeadbandPct = db;
+      dhChanged = true;
+    }
+  }
+  if (dhChanged) {
+    dhConfigDirty = true;
+    settings.saveDh(dhConfig);
+    sendDhConfig();
+  }
 }
 
 // ── Weather publish ───────────────────────────────────────────────────
@@ -288,6 +356,7 @@ void cloudTask(void*) {
   uint32_t lastInitAttemptMs = 0;
   bool everAttempted = false;
   bool wifiWasUp = false;
+  bool streamsStarted = false;
 
   for (;;) {
     const bool wifiUp = WiFi.status() == WL_CONNECTED;
@@ -298,6 +367,7 @@ void cloudTask(void*) {
         everAttempted = false;
         retryDelayMs = CLOUD_RETRY_MS;
         Serial.println("[cloud] WiFi restored - reconnecting Firebase");
+        // Streams are reopened by the library after reconnect; keep state.
       } else {
         Serial.println("[cloud] WiFi lost - local control continues");
       }
@@ -310,32 +380,37 @@ void cloudTask(void*) {
         lastInitAttemptMs = millis();
         Serial.println("[cloud] initializing Firebase...");
         firebaseManager.begin();
-        if (cloud.isReady()) {
-          retryDelayMs = CLOUD_RETRY_MS;
-          Serial.println("[cloud] Firebase ready");
-          // Initialize SSE streams once ready
-          firebaseManager.initializeStreams();
-          wxRequestDue = true;
-        } else {
-          retryDelayMs = min(retryDelayMs * 2UL, CLOUD_RETRY_MAX_MS);
-          Serial.printf("[cloud] not ready - next attempt in %lu s\n",
-                        (unsigned long)(retryDelayMs / 1000));
-        }
       }
 
       // Poll the app (auth + async tasks)
       firebaseManager.loop();
       cloudOnlineFlag = cloud.isReady();
 
+      // Auth is async, so it usually becomes ready after begin() returns.
+      // Open the SSE streams as soon as the app is ready (like SampleFirebase).
+      if (cloud.isReady() && !streamsStarted) {
+        streamsStarted = true;
+        retryDelayMs = CLOUD_RETRY_MS;
+        Serial.println("[cloud] Firebase ready");
+        firebaseManager.initializeStreams();
+        wxRequestDue = true;
+      } else if (!cloud.isReady() && everAttempted) {
+        if (millis() - lastInitAttemptMs >= retryDelayMs) {
+          retryDelayMs = min(retryDelayMs * 2UL, CLOUD_RETRY_MAX_MS);
+          lastInitAttemptMs = millis();
+          Serial.printf("[cloud] not ready - next attempt in %lu s\n",
+                        (unsigned long)(retryDelayMs / 1000));
+        }
+      }
+
       // Stream health check
       firebaseManager.checkStreamHealth();
 
+      // Poll config (params, weather key, DH config) over REST.
+      serviceConfig(false);
       if (wxRequestDue) {
         wxRequestDue = false;
-        serviceWeatherKey(true);
         doWeatherFetch();
-      } else {
-        serviceWeatherKey(false);
       }
     } else {
       cloudOnlineFlag = false;

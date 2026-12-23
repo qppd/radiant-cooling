@@ -24,6 +24,10 @@ static const uint32_t WEATHER_STALE_S  = 3600;
 static const uint32_t WEATHER_KEY_RETRY_S   = 60;
 static const uint32_t WEATHER_KEY_REFRESH_S = 3600;
 
+// Config (params, weather key, DH config) is polled over REST because only
+// one SSE stream (control) can be kept open on the heap budget.
+static const uint32_t CONFIG_POLL_MS = 15000;
+
 // Channel the peers pin their radios to (their ESP_NOW_CHANNEL). The gateway
 // follows the router while associated and re-pins to this channel whenever
 // the AP is lost, so local control keeps working offline. If the router uses
